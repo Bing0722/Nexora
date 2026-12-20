@@ -4,7 +4,7 @@ members = ["apps/desktop", "crates/nexora-ui", "crates/nexora-core", "crates/nex
 default-members = ["apps/desktop"]
 
 [workspace.package]
-version = "0.1.21"
+version = "0.1.22"
 edition = "2024"
 publish = false
 

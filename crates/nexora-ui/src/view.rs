@@ -1,588 +1,1271 @@
-//! 内置页面共享同一套路由和命令。所有可见文本从这里选择语言。
-use super::*;
+//! 主窗口壳层与工作区页面（概览 / 后台任务 / 运行日志）。
+//! 左侧导航置底的「设置…」通过宿主居中 `Dialog` 打开。
+
+use super::{Entry, Workstation, copy, kit, theme};
 use gpui_kit::{
-    assets::IconName as I,
+    assets::IconName as Glyph,
     component::{
-        ActiveTheme, Disableable, Icon, Sizable,
+        ActiveTheme, Disableable, Icon, Sizable, TitleBar, WindowExt,
         button::{Button, ButtonVariants},
+        h_flex,
+        kbd::Kbd,
+        popover::Popover,
+        scroll::ScrollableElement as _,
+        tab::TabBar,
+        v_flex,
     },
     prelude::FluentBuilder,
+    *,
 };
+use nexora_core::{BackdropStyle, Command, Job, Page, Preferences, ThemePreset};
 
-fn row() -> Div {
-    div().flex().items_center()
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum TaskFilter {
+    #[default]
+    All,
+    Success,
+    Failed,
 }
-fn col() -> Div {
-    div().flex().flex_col()
+
+impl TaskFilter {
+    fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Success => 1,
+            Self::Failed => 2,
+        }
+    }
+
+    fn from_index(ix: usize) -> Self {
+        match ix {
+            1 => Self::Success,
+            2 => Self::Failed,
+            _ => Self::All,
+        }
+    }
+
+    fn matches(self, entry: &Entry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Success => entry.success,
+            Self::Failed => !entry.success,
+        }
+    }
 }
-fn icon(i: I, n: f32) -> Icon {
-    Icon::new(i).with_size(px(n))
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LogFilter {
+    #[default]
+    All,
+    Success,
+    Failed,
+    Unlogged,
 }
-fn panel(t: &Theme) -> Div {
-    col()
-        .rounded_xl()
-        .border_1()
-        .border_color(t.border)
-        .bg(t.background)
-        .overflow_hidden()
-        .flex_shrink_0()
+
+impl LogFilter {
+    fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Success => 1,
+            Self::Failed => 2,
+            Self::Unlogged => 3,
+        }
+    }
+
+    fn from_index(ix: usize) -> Self {
+        match ix {
+            1 => Self::Success,
+            2 => Self::Failed,
+            3 => Self::Unlogged,
+            _ => Self::All,
+        }
+    }
+
+    fn matches(self, entry: &Entry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Success => entry.success,
+            Self::Failed => !entry.success,
+            Self::Unlogged => !entry.logged,
+        }
+    }
+}
+
+fn page_icon(page: Page) -> Glyph {
+    match page {
+        Page::Overview => Glyph::LayoutDashboard,
+        Page::Tasks => Glyph::ListChecks,
+        Page::Logs => Glyph::ScrollText,
+        Page::Settings => Glyph::Settings,
+    }
 }
 
 impl Workstation {
-    fn tr(&self, zh: &'static str, en: &'static str) -> &'static str {
-        if self.prefs.english { en } else { zh }
-    }
-    fn title(&self, p: Page) -> (&'static str, I) {
-        match p {
-            Page::Overview => (self.tr("概览", "Overview"), I::LayoutDashboard),
-            Page::Tasks => (self.tr("后台任务", "Tasks"), I::ListChecks),
-            Page::Logs => (self.tr("运行日志", "Logs"), I::ScrollText),
-            Page::Settings => (self.tr("设置", "Settings"), I::Settings),
-        }
-    }
-    fn action(&self, job: Job) -> &'static str {
-        match job {
-            Job::Load => self.tr("加载工作站配置", "Load preferences"),
-            Job::Check => self.tr("检查便携目录", "Check portable folder"),
-            Job::Save(_) => self.tr("保存偏好设置", "Save preferences"),
-        }
-    }
-    fn nav(&self, page: Page, cx: &Context<Self>) -> Button {
-        let t = cx.theme();
-        let (label, symbol) = self.title(page);
-        let selected = self.page == page;
-        Button::new(page.id())
-            .ghost()
-            .w_full()
-            .h_10()
+    fn check_button(&self, id: &'static str, compact: bool, cx: &Context<Self>) -> Button {
+        let en = self.prefs.english;
+        let busy = self.checking.is_some();
+        let label = if busy {
+            copy::checking(en)
+        } else {
+            copy::job_label(Job::Check, en)
+        };
+        let mut btn = Button::new(id)
+            .outline()
+            .small()
+            .icon(Icon::new(Glyph::FolderCheck).small())
+            .disabled(!self.ready || busy)
             .accessibility_label(label)
-            .when(selected, |b| b.bg(t.sidebar_accent).text_color(t.primary))
-            .child(
-                row()
-                    .w_full()
-                    .gap_3()
-                    .child(icon(symbol, 18.))
-                    .child(label)
-                    .when(selected, |d| {
-                        d.font_weight(FontWeight::SEMIBOLD)
-                            .child(div().flex_1())
-                            .child(div().size_1p5().rounded_full().bg(t.primary))
-                    }),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.send(Command::Open(page), cx)))
+            .on_click(cx.listener(|this, _, w, cx| this.send(Command::Run(Job::Check), w, cx)));
+        if compact {
+            btn = btn.tooltip(label);
+        } else {
+            btn = btn.label(label);
+        }
+        btn
     }
 
-    fn sidebar(&self, cx: &Context<Self>) -> Div {
+    fn quick_appearance_popover(&self, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.weak_entity();
+        let en = self.prefs.english;
+        let prefs = self.prefs;
+        let theme_ix = ThemePreset::ALL
+            .iter()
+            .position(|&p| p == prefs.theme)
+            .unwrap_or(1);
+        let backdrop_ix = BackdropStyle::ALL
+            .iter()
+            .position(|&b| b == prefs.backdrop)
+            .unwrap_or(0);
+
+        kit::apply_elevated_surface(
+            Popover::new("quick-appearance")
+                .anchor(Anchor::TopRight)
+                .arrow(true)
+                .trigger(
+                    Button::new("quick-appearance-btn")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(Glyph::Palette).small())
+                        .accessibility_label(copy::quick_appearance(en))
+                        .tooltip(copy::quick_appearance(en)),
+                ),
+            cx,
+        )
+        .content(move |_, _, cx| {
+            let t = cx.theme();
+            let view_theme = view.clone();
+            let view_backdrop = view.clone();
+            let view_settings = view.clone();
+            v_flex()
+                .w(rems(23.))
+                .p_3()
+                .gap_3()
+                .text_sm()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(copy::quick_appearance(en)),
+                )
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child(copy::theme_label(en)),
+                        )
+                        .child(
+                            h_flex().flex_wrap().gap_1p5().children(
+                                ThemePreset::ALL
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(ix, preset)| {
+                                        let selected = ix == theme_ix;
+                                        let v = view_theme.clone();
+                                        Button::new(SharedString::from(format!(
+                                            "quick-theme-{}",
+                                            preset.id()
+                                        )))
+                                        .small()
+                                        .when(selected, |b| b.primary())
+                                        .when(!selected, |b| b.outline())
+                                        .label(copy::theme_name(preset, en))
+                                        .on_click(
+                                            move |_, w, cx| {
+                                                let _ = v.update(cx, |this, cx| {
+                                                    this.change(
+                                                        Preferences {
+                                                            theme: preset,
+                                                            ..this.prefs
+                                                        },
+                                                        w,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        )
+                                    }),
+                            ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child(copy::backdrop_label(en)),
+                        )
+                        .child(
+                            TabBar::new("quick-backdrop")
+                                .segmented()
+                                .small()
+                                .selected_index(backdrop_ix)
+                                .children(
+                                    BackdropStyle::ALL
+                                        .into_iter()
+                                        .map(|b| copy::backdrop_name(b, en)),
+                                )
+                                .on_click(move |ix: &usize, w, cx| {
+                                    if let Some(&backdrop) = BackdropStyle::ALL.get(*ix) {
+                                        let _ = view_backdrop.update(cx, |this, cx| {
+                                            this.change(
+                                                Preferences {
+                                                    backdrop,
+                                                    ..this.prefs
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    div().pt_2().border_t_1().border_color(t.border).child(
+                        Button::new("quick-open-settings")
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .icon(Icon::new(Glyph::SlidersHorizontal).xsmall())
+                            .label(copy::open_full_settings(en))
+                            .on_click(move |_, w, cx| {
+                                let _ = view_settings.update(cx, |this, cx| {
+                                    this.send(Command::Open(Page::Settings), w, cx);
+                                });
+                            }),
+                    ),
+                )
+        })
+    }
+
+    fn render_title_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = cx.theme();
-        col()
-            .w(px(206.))
-            .h_full()
-            .flex_shrink_0()
-            .bg(t.sidebar)
-            .border_r_1()
-            .border_color(t.sidebar_border)
-            .p_4()
-            .gap_1()
-            .child(
-                row()
-                    .px_2()
-                    .h_16()
-                    .mb_4()
-                    .gap_3()
-                    .child(
-                        row()
-                            .size_9()
-                            .justify_center()
-                            .rounded_lg()
-                            .bg(t.primary)
-                            .text_color(t.primary_foreground)
-                            .child(icon(I::Layers, 22.)),
-                    )
+        let en = self.prefs.english;
+        let collapsed = self.sidebar_collapsed;
+
+        TitleBar::new().h_10().child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .px_2()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .child(kit::app_mark(20., cx))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Nexora"),
+                        )
+                        .child(
+                            Button::new("sidebar-toggle")
+                                .ghost()
+                                .small()
+                                .icon(
+                                    Icon::new(if collapsed {
+                                        Glyph::PanelLeftOpen
+                                    } else {
+                                        Glyph::PanelLeftClose
+                                    })
+                                    .small(),
+                                )
+                                .accessibility_label(copy::toggle_sidebar(en, collapsed))
+                                .tooltip(copy::toggle_sidebar(en, collapsed))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sidebar_collapsed = !this.sidebar_collapsed;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().text_xs().text_color(t.muted_foreground).child("/"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.secondary_foreground)
+                                .truncate()
+                                .child(copy::page_title(self.page, en)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_2()
+                        .items_center()
+                        .when(self.active.is_some(), |row| {
+                            row.child(kit::ShimmerHint::new(copy::running(en)))
+                        })
+                        .child(self.quick_appearance_popover(cx)),
+                ),
+        )
+    }
+
+    fn nav_item(
+        &self,
+        page: Page,
+        selected: bool,
+        badge: Option<String>,
+        alert_dot: bool,
+        cx: &Context<Self>,
+    ) -> Button {
+        let t = cx.theme();
+        let en = self.prefs.english;
+        let label = copy::page_title(page, en);
+        let collapsed = self.sidebar_collapsed;
+
+        let mut btn = Button::new(SharedString::from(format!("nav-{}", page.id())))
+            .ghost()
+            .h_9()
+            .w_full()
+            .accessibility_label(label)
+            .when(selected, |b| {
+                b.bg(t.sidebar_accent).text_color(t.foreground)
+            })
+            .when(collapsed, |b| b.tooltip(label).px_0())
+            .when(!collapsed, |b| b.px_2p5())
+            .on_click(cx.listener(move |this, _, w, cx| {
+                this.send(Command::Open(page), w, cx);
+            }));
+
+        if collapsed {
+            btn = btn.child(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .items_center()
+                    .relative()
+                    .child(Icon::new(page_icon(page)).small().text_color(if selected {
+                        t.primary
+                    } else {
+                        t.muted_foreground
+                    }))
+                    .when(alert_dot, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_2()
+                                .size_1p5()
+                                .rounded_full()
+                                .bg(t.danger),
+                        )
+                    }),
+            );
+        } else {
+            btn = btn.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2p5()
+                    .child(Icon::new(page_icon(page)).small().text_color(if selected {
+                        t.primary
+                    } else {
+                        t.muted_foreground
+                    }))
                     .child(
                         div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_xl()
-                            .child("Nexora"),
-                    ),
-            )
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(label),
+                    )
+                    .when(alert_dot, |row| {
+                        row.child(div().size_1p5().rounded_full().bg(t.danger))
+                    })
+                    .when_some(badge, |row, count| {
+                        row.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(t.muted)
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child(count),
+                        )
+                    }),
+            );
+        }
+        btn
+    }
+
+    fn render_sidebar(&self, settings_open: bool, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let en = self.prefs.english;
+        let collapsed = self.sidebar_collapsed;
+        let recipe = cx
+            .global::<theme::Palette>()
+            .surface(theme::SurfaceTier::Sidebar);
+        let task_count = (!self.history.is_empty()).then(|| self.history.len().to_string());
+
+        v_flex()
+            .w(if collapsed { rems(3.5) } else { rems(13.5) })
+            .h_full()
+            .flex_shrink_0()
+            .bg(recipe.bg)
+            .p_2p5()
+            .gap_1()
             .child(
                 div()
-                    .px_3()
                     .mb_2()
-                    .text_xs()
-                    .text_color(t.muted_foreground)
-                    .child(self.tr("工作区", "Workspace")),
+                    .child(self.check_button("sidebar-check", collapsed, cx).w_full()),
             )
+            .when(!collapsed, |col| {
+                col.child(
+                    div()
+                        .px_2p5()
+                        .mb_1()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.muted_foreground)
+                        .child(copy::workspace_group(en)),
+                )
+            })
             .children(
                 self.commands
                     .pages()
                     .iter()
                     .copied()
                     .filter(|&p| p != Page::Settings)
-                    .map(|p| self.nav(p, cx)),
+                    .map(|p| {
+                        let badge = (p == Page::Tasks).then(|| task_count.clone()).flatten();
+                        let alert_dot = p == Page::Logs && self.log_error;
+                        let selected = !settings_open && self.page == p;
+                        self.nav_item(p, selected, badge, alert_dot, cx)
+                    }),
             )
             .child(div().flex_1())
-            .child(self.nav(Page::Settings, cx))
-            .child(
-                row()
-                    .mt_3()
-                    .pt_4()
-                    .px_3()
-                    .border_t_1()
-                    .border_color(t.sidebar_border)
-                    .justify_between()
-                    .text_xs()
-                    .text_color(t.muted_foreground)
-                    .child(self.tr("轻量版", "Portable"))
-                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
-            )
-    }
-
-    fn check_button(&self, cx: &Context<Self>) -> Button {
-        Button::new("portable-check")
-            .outline()
-            .icon(icon(I::FolderCheck, 16.))
-            .label(if self.checking.is_some() {
-                self.tr("检查中…", "Checking…")
-            } else {
-                self.action(Job::Check)
-            })
-            .disabled(!self.ready || self.checking.is_some())
-            .on_click(cx.listener(|this, _, _, cx| this.send(Command::Run(Job::Check), cx)))
-    }
-
-    fn overview(&self, cx: &Context<Self>) -> Div {
-        let t = cx.theme();
-        let bright = hsla(0., 0., 1., 1.);
-        let recent = self.history.iter().find(|e| e.job == Job::Check);
-        let message = match recent.map(|e| e.success) {
-            None => self.tr(
-                "设置和日志随程序一起保存。",
-                "Settings and logs stay beside the app.",
-            ),
-            Some(true) => self.tr(
-                "配置有效，程序目录可读写。",
-                "Settings are valid. The folder is writable.",
-            ),
-            Some(false) => self.tr(
-                "请检查配置文件和目录写入权限。",
-                "Check settings and folder permissions.",
-            ),
-        };
-        let banner = row()
-            .relative()
-            .overflow_hidden()
-            .flex_shrink_0()
-            .rounded_xl()
-            .p_6()
-            .h(px(180.))
-            .bg(linear_gradient(
-                115.,
-                linear_color_stop(hsla(0.64, 0.67, 0.43, 1.), 0.),
-                linear_color_stop(hsla(0.72, 0.72, 0.61, 1.), 1.),
-            ))
-            .children([110., 166., 222., 278., 334.].map(|size| {
-                div()
-                    .absolute()
-                    .size(px(size))
-                    .right(px(102. - size / 2.))
-                    .top(px(90. - size / 2.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(bright.opacity(0.21))
-            }))
-            .child(
-                row()
-                    .absolute()
-                    .right(px(64.))
-                    .size(px(76.))
-                    .rounded_2xl()
-                    .justify_center()
-                    .bg(bright.opacity(0.15))
-                    .border_1()
-                    .border_color(bright.opacity(0.36))
-                    .text_color(bright)
-                    .child(icon(I::Layers, 42.)),
-            )
-            .child(
-                col()
-                    .gap_2()
-                    .items_start()
-                    .child(
-                        div()
-                            .text_color(bright)
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child(self.tr("便携工作站", "Portable workspace")),
-                    )
-                    .child(div().text_color(bright.opacity(0.9)).child(message))
-                    .child(
-                        div()
-                            .mt_3()
-                            .text_color(t.foreground)
-                            .child(self.check_button(cx)),
-                    ),
-            );
-        col()
-            .gap_5()
-            .child(banner)
-            .child(
-                row().gap_4().children(
-                    [
-                        (
-                            I::Palette,
-                            self.tr("外观", "Appearance"),
-                            if self.prefs.dark {
-                                self.tr("深色", "Dark")
-                            } else {
-                                self.tr("浅色", "Light")
-                            },
-                        ),
-                        (
-                            I::Globe,
-                            self.tr("语言", "Language"),
-                            if self.prefs.english {
-                                "English"
-                            } else {
-                                "简体中文"
-                            },
-                        ),
-                        (
-                            I::HardDrive,
-                            self.tr("数据位置", "Storage"),
-                            self.tr("程序目录", "App folder"),
-                        ),
-                    ]
-                    .into_iter()
-                    .map(|(symbol, key, value)| {
-                        panel(t)
-                            .flex_1()
-                            .p_4()
-                            .gap_2()
-                            .child(
-                                row()
-                                    .text_color(t.muted_foreground)
-                                    .text_sm()
-                                    .gap_2()
-                                    .child(icon(symbol, 16.))
-                                    .child(key),
-                            )
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_base()
-                                    .child(value),
-                            )
-                    }),
-                ),
-            )
-            .child(self.records(false, true, cx))
-    }
-
-    fn records(&self, logs: bool, short: bool, cx: &Context<Self>) -> Div {
-        let t = cx.theme();
-        let mut list = panel(t).child(
-            row()
-                .h(px(56.))
-                .px_5()
-                .justify_between()
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(if short {
-                            self.tr("最近任务", "Recent tasks")
-                        } else {
-                            self.tr("本次会话", "This session")
-                        }),
+            .child(self.nav_item(Page::Settings, settings_open, None, false, cx))
+            .when(!collapsed, |col| {
+                col.child(
+                    h_flex()
+                        .mt_2()
+                        .pt_2p5()
+                        .px_2p5()
+                        .border_t_1()
+                        .border_color(t.border.opacity(0.65))
+                        .justify_between()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child(copy::portable_edition(en))
+                        .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                 )
-                .when(short, |d| {
-                    d.child(
-                        Button::new("all")
+            })
+    }
+
+    fn overview_page(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let en = self.prefs.english;
+        let display_family = theme::display_font_family(cx);
+        let recent_check = self.history.iter().find(|e| e.job == Job::Check);
+        let (status_tone, status_label, status_icon, message) = if self.active.is_some() {
+            (
+                kit::Tone::Info,
+                copy::running(en),
+                Glyph::Activity,
+                copy::portable_pending(en),
+            )
+        } else {
+            match recent_check.map(|e| e.success) {
+                Some(true) => (
+                    kit::Tone::Success,
+                    copy::status_success(en),
+                    Glyph::CircleCheck,
+                    copy::portable_ready(en),
+                ),
+                Some(false) => (
+                    kit::Tone::Danger,
+                    copy::status_failed(en),
+                    Glyph::CircleX,
+                    copy::portable_failed(en),
+                ),
+                None => (
+                    kit::Tone::Neutral,
+                    copy::portable_edition(en),
+                    Glyph::HardDrive,
+                    copy::portable_pending(en),
+                ),
+            }
+        };
+
+        let hero = kit::surface_card(cx).p_6().child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_5()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_4()
+                        .items_center()
+                        .child(kit::app_mark(52., cx))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .gap_2p5()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .font_family(display_family)
+                                                .text_2xl()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(
+                                                    cx.global::<theme::Palette>().hero_number,
+                                                )
+                                                .child(copy::hero_title(en)),
+                                        )
+                                        .child(
+                                            kit::StatusPill::new("hero-status", status_label)
+                                                .tone(status_tone)
+                                                .icon(status_icon)
+                                                .pulse(self.active.is_some()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(t.muted_foreground)
+                                        .child(message),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_2p5()
+                        .child(
+                            Button::new("hero-check")
+                                .primary()
+                                .icon(Icon::new(Glyph::FolderCheck).small())
+                                .label(if self.checking.is_some() {
+                                    copy::checking(en)
+                                } else {
+                                    copy::job_label(Job::Check, en)
+                                })
+                                .disabled(!self.ready || self.checking.is_some())
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.send(Command::Run(Job::Check), w, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("hero-settings")
+                                .outline()
+                                .icon(Icon::new(Glyph::Settings).small())
+                                .label(copy::page_title(Page::Settings, en))
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.send(Command::Open(Page::Settings), w, cx);
+                                })),
+                        ),
+                ),
+        );
+
+        let kpis = [
+            kit::MetricCard::new(
+                Glyph::Palette,
+                copy::kpi_theme(en),
+                copy::theme_name(self.prefs.theme, en),
+            )
+            .accent(true),
+            kit::MetricCard::new(
+                Glyph::Sparkles,
+                copy::kpi_material(en),
+                copy::backdrop_name(self.prefs.backdrop, en),
+            ),
+            kit::MetricCard::new(
+                Glyph::Globe,
+                copy::kpi_language(en),
+                if en { "English" } else { "简体中文" },
+            ),
+            kit::MetricCard::new(
+                Glyph::ListChecks,
+                copy::kpi_session_tasks(en),
+                self.history.len().to_string(),
+            ),
+        ];
+        let kpi_grid = if narrow {
+            let mut it = kpis.into_iter();
+            v_flex()
+                .gap_3()
+                .child(h_flex().gap_3().children(it.by_ref().take(2)))
+                .child(h_flex().gap_3().children(it))
+                .into_any_element()
+        } else {
+            h_flex().gap_3().children(kpis).into_any_element()
+        };
+
+        let recent_card = kit::surface_card(cx)
+            .flex_1()
+            .min_w_0()
+            .child(
+                h_flex()
+                    .h_12()
+                    .px_5()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(copy::recent_tasks(en)),
+                    )
+                    .child(
+                        Button::new("overview-view-all")
                             .ghost()
                             .small()
-                            .label(self.tr("查看全部", "View all"))
-                            .icon(icon(I::ArrowRight, 15.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send(Command::Open(Page::Tasks), cx)
+                            .accessibility_label(copy::view_all(en))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(copy::view_all(en))
+                                    .child(Icon::new(Glyph::ChevronRight).xsmall()),
+                            )
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.send(Command::Open(Page::Tasks), w, cx);
                             })),
+                    ),
+            )
+            .when_some(self.active, |card, (_, job)| {
+                card.child(
+                    h_flex()
+                        .h_11()
+                        .px_5()
+                        .gap_3()
+                        .border_t_1()
+                        .border_color(t.border.opacity(0.6))
+                        .child(Icon::new(Glyph::Activity).small().text_color(t.info))
+                        .child(div().flex_1().child(copy::job_label(job, en)))
+                        .child(kit::ShimmerHint::new(copy::running(en))),
+                )
+            })
+            .when(self.history.is_empty() && self.active.is_none(), |card| {
+                card.child(
+                    div()
+                        .px_5()
+                        .py_6()
+                        .border_t_1()
+                        .border_color(t.border.opacity(0.6))
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child(copy::no_records(en)),
+                )
+            })
+            .children(self.history.iter().take(5).map(|e| {
+                let (tone, label, icon) = if e.success {
+                    (
+                        kit::Tone::Success,
+                        copy::status_success(en),
+                        Glyph::CircleCheck,
                     )
-                })
-                .when(!short, |d| {
-                    d.child(div().text_xs().text_color(t.muted_foreground).child("UTC"))
-                }),
-        );
-        if !logs && let Some((_, job)) = self.active {
-            list = list.child(
-                row()
-                    .gap_3()
+                } else {
+                    (kit::Tone::Danger, copy::status_failed(en), Glyph::CircleX)
+                };
+                h_flex()
+                    .h_11()
                     .px_5()
-                    .h_12()
-                    .child(icon(I::Activity, 16.))
-                    .child(self.action(job))
-                    .child(self.tr("运行中", "Running")),
-            );
-        }
-        for e in self.history.iter().take(if short { 3 } else { 50 }) {
-            let (label, color, symbol) = if e.success {
-                (self.tr("成功", "Success"), t.success, I::CircleCheck)
-            } else {
-                (self.tr("失败", "Failed"), t.danger, I::CircleX)
-            };
-            let name = if logs {
-                match e.job {
-                    Job::Check => "portable.check",
-                    Job::Save(_) => "settings.save",
-                    Job::Load => "settings.load",
-                }
-            } else {
-                self.action(e.job)
-            };
-            list = list.child(
-                row()
-                    .id(("event", e.id))
+                    .gap_3()
                     .border_t_1()
-                    .border_color(t.border)
-                    .h_12()
-                    .px_5()
-                    .gap_3()
-                    .child(icon(symbol, 17.).text_color(color))
-                    .child(name)
-                    .when(logs && !e.logged, |d| {
-                        d.child(self.tr("未写入", "Not logged"))
-                    })
-                    .child(div().flex_1())
-                    .child(div().text_sm().child(label))
+                    .border_color(t.border.opacity(0.6))
+                    .child(
+                        Icon::new(icon)
+                            .small()
+                            .text_color(kit::tone_colors(tone, cx).0),
+                    )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(copy::job_label(e.job, en)),
+                    )
+                    .child(
+                        kit::StatusPill::new(("ov-status", e.id), label)
+                            .tone(tone)
+                            .icon(icon),
+                    )
+                    .child(
+                        div()
+                            .w(rems(5.2))
+                            .text_right()
+                            .text_xs()
                             .text_color(t.muted_foreground)
-                            .text_sm()
-                            .child(if short {
-                                format!("{} UTC", e.time)
-                            } else {
-                                e.time.clone()
-                            }),
-                    ),
+                            .child(format!("{} UTC", e.time)),
+                    )
+            }));
+
+        let rules = [
+            (Glyph::Folder, copy::rule_single_dir(en)),
+            (Glyph::Database, copy::rule_settings_schema(en)),
+            (Glyph::RefreshCw, copy::rule_log_rotate(en)),
+            (Glyph::ShieldCheck, copy::rule_no_secrets(en)),
+        ];
+        let rules_card = kit::surface_card(cx)
+            .flex_1()
+            .min_w_0()
+            .child(
+                h_flex().h_12().px_5().items_center().child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(copy::workspace_rules(en)),
+                ),
+            )
+            .child(
+                v_flex()
+                    .px_5()
+                    .py_3()
+                    .gap_2p5()
+                    .border_t_1()
+                    .border_color(t.border.opacity(0.6))
+                    .children(rules.into_iter().map(|(icon, text)| {
+                        h_flex()
+                            .gap_2p5()
+                            .items_center()
+                            .text_xs()
+                            .text_color(t.secondary_foreground)
+                            .child(Icon::new(icon).xsmall().text_color(t.primary))
+                            .child(div().flex_1().min_w_0().child(text))
+                    })),
+            )
+            .child(
+                v_flex()
+                    .px_5()
+                    .py_3()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(t.border.opacity(0.6))
+                    .children(["Ctrl+, / Ctrl+4", "Ctrl+B", "F5"].into_iter().map(|key| {
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .text_color(t.muted_foreground)
+                                    .child(copy::shortcut_desc(en, key)),
+                            )
+                            .child(Kbd::label(key))
+                    })),
             );
-        }
-        list
-    }
-    fn choice(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        symbol: I,
-        prefs: Preferences,
-        cx: &Context<Self>,
-    ) -> Button {
-        let selected = prefs == self.prefs;
-        Button::new(id)
-            .label(label)
-            .icon(icon(if selected { I::Check } else { symbol }, 16.))
-            .disabled(!self.ready)
-            .map(|b| if selected { b.primary() } else { b.outline() })
-            .on_click(cx.listener(move |this, _, _, cx| this.change(prefs, cx)))
-    }
-    fn settings(&self, cx: &Context<Self>) -> Div {
-        let t = cx.theme();
-        let p = self.prefs;
-        let line = |symbol, label: &'static str| {
-            row()
-                .p_5()
-                .gap_3()
-                .child(icon(symbol, 19.).text_color(t.primary))
-                .child(label)
-                .child(div().flex_1())
+
+        let lower = if narrow {
+            v_flex()
+                .gap_4()
+                .child(recent_card)
+                .child(rules_card)
+                .into_any_element()
+        } else {
+            h_flex()
+                .gap_4()
+                .items_stretch()
+                .child(recent_card)
+                .child(rules_card)
+                .into_any_element()
         };
-        col()
-            .gap_5()
+
+        v_flex().gap_5().child(hero).child(kpi_grid).child(lower)
+    }
+
+    fn tasks_page(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let en = self.prefs.english;
+        let mono = t.mono_font_family.clone();
+        let total = self.history.len();
+        let ok_count = self.history.iter().filter(|e| e.success).count();
+        let fail_count = total - ok_count;
+        let filtered: Vec<&Entry> = self
+            .history
+            .iter()
+            .filter(|e| self.task_filter.matches(e))
+            .collect();
+
+        let header = h_flex()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap_3()
             .child(
-                panel(t)
+                h_flex()
+                    .gap_2()
+                    .items_center()
                     .child(
-                        line(I::Palette, self.tr("主题", "Theme"))
-                            .child(self.choice(
-                                "light",
-                                self.tr("浅色", "Light"),
-                                I::Sun,
-                                Preferences { dark: false, ..p },
-                                cx,
-                            ))
-                            .child(self.choice(
-                                "dark",
-                                self.tr("深色", "Dark"),
-                                I::Moon,
-                                Preferences { dark: true, ..p },
-                                cx,
-                            )),
+                        kit::StatusPill::new("tasks-total", format!("{total}"))
+                            .tone(kit::Tone::Neutral),
                     )
                     .child(
-                        line(I::Languages, self.tr("界面语言", "Language"))
-                            .border_t_1()
-                            .border_color(t.border)
-                            .child(self.choice(
-                                "zh",
-                                "简体中文",
-                                I::Globe,
-                                Preferences {
-                                    english: false,
-                                    ..p
-                                },
-                                cx,
-                            ))
-                            .child(self.choice(
-                                "en",
-                                "English",
-                                I::Globe,
-                                Preferences { english: true, ..p },
-                                cx,
-                            )),
+                        kit::StatusPill::new(
+                            "tasks-ok",
+                            format!("{} {ok_count}", copy::status_success(en)),
+                        )
+                        .tone(kit::Tone::Success)
+                        .icon(Glyph::CircleCheck),
+                    )
+                    .when(fail_count > 0, |row| {
+                        row.child(
+                            kit::StatusPill::new(
+                                "tasks-fail",
+                                format!("{} {fail_count}", copy::status_failed(en)),
+                            )
+                            .tone(kit::Tone::Danger)
+                            .icon(Glyph::CircleX),
+                        )
+                    })
+                    .child(
+                        div()
+                            .ml_1()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(copy::tasks_hint(en)),
                     ),
             )
             .child(
-                panel(t)
-                    .p_5()
-                    .gap_3()
+                h_flex()
+                    .gap_2()
+                    .items_center()
                     .child(
-                        row()
-                            .gap_2()
-                            .child(icon(I::Folder, 18.))
-                            .child(self.tr("便携数据", "Portable data")),
+                        TabBar::new("tasks-filter")
+                            .segmented()
+                            .small()
+                            .selected_index(self.task_filter.index())
+                            .children([
+                                copy::filter_all(en),
+                                copy::status_success(en),
+                                copy::status_failed(en),
+                            ])
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                this.task_filter = TaskFilter::from_index(*ix);
+                                cx.notify();
+                            })),
                     )
-                    .child(div().text_color(t.muted_foreground).child(self.tr(
-                        "以下文件保存在 Nexora 程序所在目录。",
-                        "These files stay in the Nexora application folder.",
-                    )))
-                    .child("settings.toml")
-                    .child("logs/nexora.log"),
+                    .child(self.check_button("tasks-check", false, cx)),
+            );
+
+        let table = kit::surface_card(cx)
+            .child(
+                h_flex()
+                    .h_10()
+                    .px_5()
+                    .gap_3()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.muted_foreground)
+                    .child(div().w(rems(3.5)).child("#ID"))
+                    .child(div().flex_1().child(copy::page_title(Page::Tasks, en)))
+                    .child(div().w(rems(6.5)).child(copy::col_status(en)))
+                    .child(div().w(rems(5.5)).text_right().child("UTC")),
             )
-            .when(self.saving.is_some(), |d| {
-                d.child(self.tr("正在保存…", "Saving…"))
+            .when_some(self.active, |card, (id, job)| {
+                card.child(
+                    h_flex()
+                        .h_12()
+                        .px_5()
+                        .gap_3()
+                        .border_t_1()
+                        .border_color(t.border.opacity(0.6))
+                        .child(
+                            div()
+                                .w(rems(3.5))
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child(format!("#{id}")),
+                        )
+                        .child(div().flex_1().child(copy::job_label(job, en)))
+                        .child(
+                            div()
+                                .w(rems(6.5))
+                                .child(kit::ShimmerHint::new(copy::running(en))),
+                        )
+                        .child(div().w(rems(5.5)).text_right().text_xs().child("—")),
+                )
             })
+            .when(filtered.is_empty() && self.active.is_none(), |card| {
+                card.child(
+                    v_flex()
+                        .py_10()
+                        .gap_3()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(t.border.opacity(0.6))
+                        .child(div().text_xs().text_color(t.muted_foreground).child(
+                            if self.history.is_empty() {
+                                copy::no_records(en)
+                            } else {
+                                copy::no_filtered_records(en)
+                            },
+                        ))
+                        .when(self.task_filter != TaskFilter::All, |col| {
+                            col.child(
+                                Button::new("tasks-reset-filter")
+                                    .outline()
+                                    .small()
+                                    .label(copy::reset_filter(en))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.task_filter = TaskFilter::All;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .children(filtered.into_iter().map(|e| {
+                let (tone, label, icon) = if e.success {
+                    (
+                        kit::Tone::Success,
+                        copy::status_success(en),
+                        Glyph::CircleCheck,
+                    )
+                } else {
+                    (kit::Tone::Danger, copy::status_failed(en), Glyph::CircleX)
+                };
+                h_flex()
+                    .id(("task-row", e.id))
+                    .h_12()
+                    .px_5()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(t.border.opacity(0.6))
+                    .child(
+                        div()
+                            .w(rems(3.5))
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(format!("#{}", e.id)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(copy::job_label(e.job, en)),
+                    )
+                    .child(
+                        h_flex().w(rems(6.5)).child(
+                            kit::StatusPill::new(("task-pill", e.id), label)
+                                .tone(tone)
+                                .icon(icon),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .w(rems(5.5))
+                            .text_right()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(e.time.clone()),
+                    )
+            }));
+
+        v_flex().gap_4().child(header).child(table)
+    }
+
+    fn logs_page(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let en = self.prefs.english;
+        let mono = t.mono_font_family.clone();
+        let filtered: Vec<&Entry> = self
+            .history
+            .iter()
+            .filter(|e| self.log_filter.matches(e))
+            .collect();
+
+        let header = h_flex()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .child(
+                kit::StatusPill::new("logs-spec", copy::logs_spec(en))
+                    .tone(kit::Tone::Neutral)
+                    .icon(Glyph::ScrollText),
+            )
+            .child(
+                TabBar::new("logs-filter")
+                    .segmented()
+                    .small()
+                    .selected_index(self.log_filter.index())
+                    .children([
+                        copy::filter_all(en),
+                        copy::status_success(en),
+                        copy::status_failed(en),
+                        copy::status_unlogged(en),
+                    ])
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        this.log_filter = LogFilter::from_index(*ix);
+                        cx.notify();
+                    })),
+            );
+
+        let stream = kit::surface_card(cx)
+            .child(
+                h_flex()
+                    .h_10()
+                    .px_5()
+                    .gap_3()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.muted_foreground)
+                    .child(div().w(rems(5.5)).child("UTC"))
+                    .child(div().flex_1().child(copy::page_title(Page::Logs, en)))
+                    .child(div().w(rems(6.5)).child(copy::col_status(en)))
+                    .child(div().w(rems(5.5)).text_right().child(copy::col_file(en))),
+            )
+            .when(filtered.is_empty(), |card| {
+                card.child(
+                    v_flex()
+                        .py_10()
+                        .gap_3()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(t.border.opacity(0.6))
+                        .child(div().text_xs().text_color(t.muted_foreground).child(
+                            if self.history.is_empty() {
+                                copy::no_records(en)
+                            } else {
+                                copy::no_filtered_records(en)
+                            },
+                        ))
+                        .when(self.log_filter != LogFilter::All, |col| {
+                            col.child(
+                                Button::new("logs-reset-filter")
+                                    .outline()
+                                    .small()
+                                    .label(copy::reset_filter(en))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.log_filter = LogFilter::All;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .children(filtered.into_iter().map(|e| {
+                let (tone, label, icon) = if e.success {
+                    (
+                        kit::Tone::Success,
+                        copy::status_success(en),
+                        Glyph::CircleCheck,
+                    )
+                } else {
+                    (kit::Tone::Danger, copy::status_failed(en), Glyph::CircleX)
+                };
+                h_flex()
+                    .id(("log-row", e.id))
+                    .h_11()
+                    .px_5()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(t.border.opacity(0.6))
+                    .child(
+                        div()
+                            .w(rems(5.5))
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(e.time.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .truncate()
+                            .child(copy::job_code(e.job)),
+                    )
+                    .child(
+                        h_flex().w(rems(6.5)).child(
+                            kit::StatusPill::new(("log-pill", e.id), label)
+                                .tone(tone)
+                                .icon(icon),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .w(rems(5.5))
+                            .text_right()
+                            .text_xs()
+                            .text_color(if e.logged {
+                                t.muted_foreground
+                            } else {
+                                t.warning
+                            })
+                            .child(if e.logged {
+                                "OK"
+                            } else {
+                                copy::status_unlogged(en)
+                            }),
+                    )
+            }));
+
+        v_flex().gap_4().child(header).child(stream)
     }
 }
 
 impl Render for Workstation {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings_open = window.has_active_dialog(cx);
         let t = cx.theme();
+        let en = self.prefs.english;
+        let narrow = window.viewport_size().width < px(920.);
+
         let content = match self.page {
-            Page::Overview => self.overview(cx),
-            Page::Settings => self.settings(cx),
-            Page::Tasks => self.records(false, false, cx),
-            Page::Logs => self.records(true, false, cx),
+            Page::Overview => self.overview_page(narrow, cx),
+            Page::Tasks => self.tasks_page(cx),
+            Page::Logs => self.logs_page(cx),
+            // 设置统一通过居中模态弹窗展示，底层页面回落为概览。
+            Page::Settings => self.overview_page(narrow, cx),
         };
-        row()
+
+        let stage = kit::stage_surface(cx)
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .mr_2()
+            .mb_2()
+            .mt_1()
+            .child(
+                v_flex()
+                    .id(SharedString::from(format!("stage-{}", self.page.id())))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p_6()
+                    .gap_4()
+                    .when(self.rejected, |col| {
+                        col.child(kit::StatusBanner::new(
+                            kit::Tone::Warning,
+                            Glyph::CircleAlert,
+                            copy::err_rejected(en),
+                        ))
+                    })
+                    .when(self.settings_error, |col| {
+                        col.child(kit::StatusBanner::new(
+                            kit::Tone::Danger,
+                            Glyph::CircleAlert,
+                            copy::err_settings_session_only(en),
+                        ))
+                    })
+                    .when(self.log_error, |col| {
+                        col.child(kit::StatusBanner::new(
+                            kit::Tone::Warning,
+                            Glyph::CircleAlert,
+                            copy::err_log_write(en),
+                        ))
+                    })
+                    .child(content),
+            );
+
+        v_flex()
+            .relative()
             .size_full()
+            .key_context("Nexora")
             .track_focus(&self.focus)
             .bg(t.background)
             .text_color(t.foreground)
+            .font(theme::ui_font(cx))
             .text_sm()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.modifiers.control
-                    && let Some(page) = shortcut(&event.keystroke.key)
-                {
-                    this.send(Command::Open(page), cx);
+            .on_action(cx.listener(|this, _: &super::OpenOverview, w, cx| {
+                this.send(Command::Open(Page::Overview), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &super::OpenTasks, w, cx| {
+                this.send(Command::Open(Page::Tasks), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &super::OpenLogs, w, cx| {
+                this.send(Command::Open(Page::Logs), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &super::OpenSettings, w, cx| {
+                this.send(Command::Open(Page::Settings), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &super::ToggleSidebar, _, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::CheckPortable, w, cx| {
+                if this.ready && this.checking.is_none() {
+                    this.send(Command::Run(Job::Check), w, cx);
                 }
             }))
-            .child(self.sidebar(cx))
+            .children(kit::ambient_backdrop(cx))
+            .child(self.render_title_bar(cx))
             .child(
-                col()
+                h_flex()
                     .flex_1()
+                    .min_h_0()
                     .min_w_0()
-                    .h_full()
-                    .child(
-                        row()
-                            .px_8()
-                            .h_20()
-                            .flex_shrink_0()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.title(self.page).0),
-                            )
-                            .when(self.page == Page::Tasks, |d| d.child(self.check_button(cx)))
-                            .when(self.page == Page::Overview, |d| {
-                                d.child(
-                                    Button::new("theme")
-                                        .ghost()
-                                        .icon(icon(
-                                            if self.prefs.dark { I::Sun } else { I::Moon },
-                                            18.,
-                                        ))
-                                        .tooltip(self.tr("切换主题", "Toggle theme"))
-                                        .disabled(!self.ready)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.change(
-                                                Preferences {
-                                                    dark: !this.prefs.dark,
-                                                    ..this.prefs
-                                                },
-                                                cx,
-                                            )
-                                        })),
-                                )
-                            }),
-                    )
-                    .when(self.rejected, |d| {
-                        d.child(div().px_8().pb_3().text_color(t.danger).child(
-                            self.tr("未受理，请稍后重试。", "Not accepted. Try again later."),
-                        ))
-                    })
-                    .when(self.settings_error, |d| {
-                        d.child(div().px_8().pb_3().text_color(t.danger).child(self.tr(
-                            "设置仅在本次生效，请检查配置和写入权限。",
-                            "Session only. Check settings and write access.",
-                        )))
-                    })
-                    .when(self.log_error, |d| {
-                        d.child(
-                            div()
-                                .px_8()
-                                .pb_3()
-                                .text_color(t.danger)
-                                .child(self.tr("日志写入失败", "Could not save logs")),
-                        )
-                    })
-                    .child(
-                        col()
-                            .id(SharedString::from(format!("content-{}", self.page.id())))
-                            .overflow_y_scroll()
-                            .flex_1()
-                            .min_h_0()
-                            .px_8()
-                            .pb_8()
-                            .child(content),
-                    ),
+                    .items_stretch()
+                    .child(self.render_sidebar(settings_open, cx))
+                    .child(stage),
             )
-    }
-}
-
-/// 快捷键按稳定路由解析，注册顺序和本地化标题不参与匹配。
-fn shortcut(key: &str) -> Option<Page> {
-    match key {
-        "1" => Some(Page::Overview),
-        "2" => Some(Page::Tasks),
-        "3" => Some(Page::Logs),
-        "4" => Some(Page::Settings),
-        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Page, shortcut};
+    use super::{Entry, LogFilter, TaskFilter};
+    use nexora_core::Job;
+
+    fn sample(id: u64, success: bool, logged: bool) -> Entry {
+        Entry {
+            id,
+            job: Job::Check,
+            time: "12:00:00".into(),
+            success,
+            logged,
+        }
+    }
+
     #[test]
-    fn shortcuts_match_sidebar_order() {
-        assert_eq!(
-            ["1", "2", "3", "4"].map(shortcut),
-            [
-                Some(Page::Overview),
-                Some(Page::Tasks),
-                Some(Page::Logs),
-                Some(Page::Settings)
-            ]
-        );
-        assert_eq!(shortcut("5"), None);
+    fn task_and_log_filters_match_expected_entries() {
+        let ok = sample(1, true, true);
+        let fail = sample(2, false, true);
+        let unlogged = sample(3, true, false);
+
+        assert!(TaskFilter::All.matches(&ok) && TaskFilter::All.matches(&fail));
+        assert!(TaskFilter::Success.matches(&ok) && !TaskFilter::Success.matches(&fail));
+        assert!(TaskFilter::Failed.matches(&fail) && !TaskFilter::Failed.matches(&ok));
+
+        assert!(LogFilter::All.matches(&unlogged));
+        assert!(LogFilter::Success.matches(&ok) && !LogFilter::Success.matches(&fail));
+        assert!(LogFilter::Failed.matches(&fail) && !LogFilter::Failed.matches(&ok));
+        assert!(LogFilter::Unlogged.matches(&unlogged) && !LogFilter::Unlogged.matches(&ok));
     }
 }

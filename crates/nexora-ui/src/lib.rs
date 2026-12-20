@@ -1,15 +1,47 @@
 //! GPUI 实体只持有页面与会话快照。入口负责后台工作线程的生命周期。
+mod copy;
+mod kit;
+mod settings;
+mod theme;
 mod view;
+
 use gpui_kit::{
-    component::{Theme, ThemeMode},
+    component::{TitleBar, WindowExt},
     *,
 };
-use nexora_core::{Command, Commands, Event, Job, Page, Preferences, Receipt, Receiver};
+use nexora_core::{
+    Command, Commands, Event, Job, Page, Preferences, Receipt, Receiver, ThemePreset,
+};
+use settings::SettingsSection;
 use std::{collections::VecDeque, time::UNIX_EPOCH};
+use view::{LogFilter, TaskFilter};
+
+gpui_kit::actions!(
+    nexora,
+    [
+        OpenOverview,
+        OpenTasks,
+        OpenLogs,
+        OpenSettings,
+        ToggleSidebar,
+        CheckPortable,
+    ]
+);
 
 pub fn run(commands: Commands, events: Receiver<Event>) {
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
+        component::set_locale("zh-CN");
+        cx.bind_keys([
+            KeyBinding::new("ctrl-1", OpenOverview, Some("Nexora")),
+            KeyBinding::new("ctrl-2", OpenTasks, Some("Nexora")),
+            KeyBinding::new("ctrl-3", OpenLogs, Some("Nexora")),
+            KeyBinding::new("ctrl-4", OpenSettings, Some("Nexora")),
+            KeyBinding::new("ctrl-,", OpenSettings, Some("Nexora")),
+            KeyBinding::new("ctrl-b", ToggleSidebar, Some("Nexora")),
+            KeyBinding::new("f5", CheckPortable, Some("Nexora")),
+        ]);
+        cx.set_global(theme::Palette::default());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit()
@@ -17,9 +49,10 @@ pub fn run(commands: Commands, events: Receiver<Event>) {
         })
         .detach();
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1040.), px(700.)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(1120.), px(720.)), cx)),
             window_min_size: Some(size(px(760.), px(540.))),
-            ..Default::default()
+            window_background: theme::window_appearance(Preferences::default().backdrop),
+            ..TitleBar::window_options()
         };
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("Nexora");
@@ -48,6 +81,10 @@ struct Workstation {
     focus: FocusHandle,
     page: Page,
     prefs: Preferences,
+    settings_section: SettingsSection,
+    sidebar_collapsed: bool,
+    task_filter: TaskFilter,
+    log_filter: LogFilter,
     ready: bool,
     saving: Option<u64>,
     checking: Option<u64>,
@@ -68,18 +105,36 @@ impl Workstation {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let window_handle = window.window_handle();
         let listener = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
-                if this.update(cx, |this, cx| this.receive(event, cx)).is_err() {
+                let updated = window_handle
+                    .update(cx, |_, w, cx| {
+                        this.update(cx, |this, cx| this.receive(event, w, cx))
+                    })
+                    .and_then(|res| res);
+                if updated.is_err() {
                     break;
                 }
             }
         });
+        // 当处于「跟随系统」主题时，系统深浅切换后立即重新派生主题令牌。
+        cx.observe_window_appearance(window, |this, w, cx| {
+            if this.prefs.theme == ThemePreset::System {
+                theme::sync(&this.prefs, w, cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let mut this = Self {
             commands,
             focus,
             page: Page::Overview,
             prefs: Preferences::default(),
+            settings_section: SettingsSection::default(),
+            sidebar_collapsed: false,
+            task_filter: TaskFilter::default(),
+            log_filter: LogFilter::default(),
             ready: false,
             saving: None,
             checking: None,
@@ -90,37 +145,21 @@ impl Workstation {
             history: VecDeque::new(),
             _events: listener,
         };
-        this.apply_theme(cx);
-        this.send(Command::Run(Job::Load), cx);
+        theme::sync(&this.prefs, window, cx);
+        this.send(Command::Run(Job::Load), window, cx);
         this
     }
 
-    fn apply_theme(&self, cx: &mut App) {
-        let dark = self.prefs.dark;
-        Theme::change(
-            if dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            },
-            None,
-            cx,
-        );
-        Theme::update(cx, |t| {
-            t.font_size = px(16.);
-            t.radius = px(8.);
-            t.colors.primary = hsla(0.65, 0.76, if dark { 0.73 } else { 0.55 }, 1.);
-            t.colors.primary_hover = hsla(0.65, 0.76, if dark { 0.78 } else { 0.50 }, 1.);
-            t.colors.primary_active = hsla(0.65, 0.76, if dark { 0.68 } else { 0.45 }, 1.);
-            t.colors.sidebar = hsla(0.64, 0.24, if dark { 0.115 } else { 0.968 }, 1.);
-            t.colors.sidebar_accent = t.colors.primary.opacity(if dark { 0.19 } else { 0.11 });
-        });
-    }
-
-    fn send(&mut self, cmd: Command, cx: &mut Context<Self>) {
+    fn send(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.rejected = false;
         match self.commands.dispatch(cmd) {
-            Ok(Receipt::Opened(page)) => self.page = page,
+            Ok(Receipt::Opened(Page::Settings)) => self.open_settings_dialog(window, cx),
+            Ok(Receipt::Opened(page)) => {
+                if window.has_active_dialog(cx) {
+                    window.close_dialog(cx);
+                }
+                self.page = page;
+            }
             Ok(Receipt::Queued(id)) => match cmd {
                 Command::Run(Job::Save(_)) => self.saving = Some(id),
                 Command::Run(Job::Check) => self.checking = Some(id),
@@ -131,20 +170,20 @@ impl Workstation {
         cx.notify();
     }
 
-    fn change(&mut self, prefs: Preferences, cx: &mut Context<Self>) {
+    fn change(&mut self, prefs: Preferences, window: &mut Window, cx: &mut Context<Self>) {
         if !self.ready || self.prefs == prefs {
             return;
         }
         self.prefs = prefs;
-        self.apply_theme(cx);
-        self.send(Command::Run(Job::Save(prefs)), cx);
+        theme::sync(&self.prefs, window, cx);
+        self.send(Command::Run(Job::Save(prefs)), window, cx);
         if self.rejected {
             self.settings_error = true;
             self.saving = None;
         }
     }
 
-    fn receive(&mut self, event: Event, cx: &mut Context<Self>) {
+    fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Started(id, job) => self.active = Some((id, job)),
             Event::Finished {
@@ -162,10 +201,10 @@ impl Workstation {
                         self.settings_error = result.is_err();
                         if let Ok(p) = &result {
                             self.prefs = *p;
-                            self.apply_theme(cx);
+                            theme::sync(&self.prefs, window, cx);
                         }
                     }
-                    // 旧保存回执只进入历史，不能覆盖刚切换的主题或语言。
+                    // 旧保存回执只进入历史，不能覆盖刚切换的主题、材质或语言。
                     Job::Save(_) if self.saving == Some(id) => {
                         self.saving = None;
                         self.settings_error = result.is_err();

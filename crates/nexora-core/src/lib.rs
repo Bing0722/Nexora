@@ -22,9 +22,116 @@ impl Page {
     }
 }
 
+/// 内置语义主题预设标识。纯数据枚举，具体调色由 UI 主题引擎派生。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemePreset {
+    /// 跟随系统浅色或深色外观，分别映射到 `Frost` 或 `Obsidian`。
+    System,
+    /// 深碳黑曜石（默认主题）。
+    #[default]
+    Obsidian,
+    /// 极光深海青。
+    Aurora,
+    /// 云霜瓷白（浅色主题）。
+    Frost,
+    /// 暮紫晶境。
+    Amethyst,
+    /// 暖砂晨曦（浅色主题）。
+    Sand,
+}
+
+impl ThemePreset {
+    /// 全部主题预设，按设置面板展示顺序排列。
+    pub const ALL: [Self; 6] = [
+        Self::System,
+        Self::Obsidian,
+        Self::Aurora,
+        Self::Frost,
+        Self::Amethyst,
+        Self::Sand,
+    ];
+
+    /// 返回写入 `settings.toml` 的稳定标识。
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Obsidian => "obsidian",
+            Self::Aurora => "aurora",
+            Self::Frost => "frost",
+            Self::Amethyst => "amethyst",
+            Self::Sand => "sand",
+        }
+    }
+
+    /// 解析配置中的主题标识，向后兼容旧版 `"dark"` 与 `"light"`。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "system" => Some(Self::System),
+            "obsidian" | "dark" => Some(Self::Obsidian),
+            "aurora" => Some(Self::Aurora),
+            "frost" | "light" => Some(Self::Frost),
+            "amethyst" => Some(Self::Amethyst),
+            "sand" => Some(Self::Sand),
+            _ => None,
+        }
+    }
+}
+
+/// 窗口与表面材质样式。具体合成能力由平台后端与 UI 材质层决定。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackdropStyle {
+    /// 液态玻璃（默认材质）：主卡片斜向折射高光，浮层保持高密度磨砂。
+    #[default]
+    LiquidGlass,
+    /// 半透明磨砂亚克力材质。
+    Acrylic,
+    /// Windows 11 原生云母材质。
+    Mica,
+    /// Windows 11 深层云母材质。
+    MicaAlt,
+    /// 纯色不透明基线材质。
+    Opaque,
+}
+
+impl BackdropStyle {
+    /// 全部材质选项，按设置面板分段控件顺序排列。
+    pub const ALL: [Self; 5] = [
+        Self::LiquidGlass,
+        Self::Acrylic,
+        Self::Mica,
+        Self::MicaAlt,
+        Self::Opaque,
+    ];
+
+    /// 返回写入 `settings.toml` 的稳定标识。
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::LiquidGlass => "liquid-glass",
+            Self::Acrylic => "acrylic",
+            Self::Mica => "mica",
+            Self::MicaAlt => "mica-alt",
+            Self::Opaque => "opaque",
+        }
+    }
+
+    /// 解析配置中的材质标识。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "liquid-glass" => Some(Self::LiquidGlass),
+            "acrylic" => Some(Self::Acrylic),
+            "mica" => Some(Self::Mica),
+            "mica-alt" => Some(Self::MicaAlt),
+            "opaque" => Some(Self::Opaque),
+            _ => None,
+        }
+    }
+}
+
+/// 工作站会话与便携配置共用的用户偏好快照。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Preferences {
-    pub dark: bool,
+    pub theme: ThemePreset,
+    pub backdrop: BackdropStyle,
     pub english: bool,
 }
 
@@ -232,7 +339,8 @@ mod tests {
     fn ordered_jobs_survive_failure() {
         let (mut commands, rx, worker) = start(Memory(Preferences::default())).unwrap();
         let p = Preferences {
-            dark: true,
+            theme: ThemePreset::Aurora,
+            backdrop: BackdropStyle::Acrylic,
             english: true,
         };
         for (index, job) in [Job::Save(p), Job::Check, Job::Load]
@@ -257,5 +365,29 @@ mod tests {
             }
         }
         worker.shutdown().unwrap();
+    }
+
+    #[test]
+    fn theme_and_backdrop_identifiers_round_trip_with_legacy_aliases() {
+        for preset in ThemePreset::ALL {
+            assert_eq!(ThemePreset::parse(preset.id()), Some(preset));
+        }
+        assert_eq!(ThemePreset::parse("dark"), Some(ThemePreset::Obsidian));
+        assert_eq!(ThemePreset::parse("light"), Some(ThemePreset::Frost));
+        assert_eq!(ThemePreset::parse("neon"), None);
+
+        for backdrop in BackdropStyle::ALL {
+            assert_eq!(BackdropStyle::parse(backdrop.id()), Some(backdrop));
+        }
+        assert_eq!(BackdropStyle::parse("glass"), None);
+
+        assert_eq!(
+            Preferences::default(),
+            Preferences {
+                theme: ThemePreset::Obsidian,
+                backdrop: BackdropStyle::LiquidGlass,
+                english: false,
+            }
+        );
     }
 }

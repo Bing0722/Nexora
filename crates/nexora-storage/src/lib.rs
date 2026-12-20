@@ -1,5 +1,5 @@
 //! 轻量版仅访问程序目录。由内核的串行工作线程独占此适配器。
-use nexora_core::{Job, Preferences, Storage};
+use nexora_core::{BackdropStyle, Job, Preferences, Storage, ThemePreset};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -18,20 +18,39 @@ fn invalid() -> io::Error {
 
 fn parse(text: &str) -> io::Result<Preferences> {
     let cfg = toml::from_str::<toml::Table>(text).map_err(|_| invalid())?;
-    if cfg.len() != 3 || cfg.get("schema").and_then(toml::Value::as_integer) != Some(1) {
+    // 严格拒绝未知键，避免静默忽略未来字段或拼写错误。
+    if !cfg
+        .keys()
+        .all(|key| matches!(key.as_str(), "schema" | "theme" | "language" | "backdrop"))
+    {
         return Err(invalid());
     }
-    let dark = match cfg.get("theme").and_then(toml::Value::as_str) {
-        Some("light") => false,
-        Some("dark") => true,
-        _ => return Err(invalid()),
-    };
+    if cfg.get("schema").and_then(toml::Value::as_integer) != Some(1) {
+        return Err(invalid());
+    }
+    let theme = cfg
+        .get("theme")
+        .and_then(toml::Value::as_str)
+        .and_then(ThemePreset::parse)
+        .ok_or_else(invalid)?;
     let english = match cfg.get("language").and_then(toml::Value::as_str) {
         Some("zh-CN") => false,
         Some("en-US") => true,
         _ => return Err(invalid()),
     };
-    Ok(Preferences { dark, english })
+    // 旧版 3 键配置缺失 backdrop 时平滑回落至默认液态玻璃；存在时必须合法。
+    let backdrop = match cfg.get("backdrop") {
+        None => BackdropStyle::LiquidGlass,
+        Some(value) => value
+            .as_str()
+            .and_then(BackdropStyle::parse)
+            .ok_or_else(invalid)?,
+    };
+    Ok(Preferences {
+        theme,
+        backdrop,
+        english,
+    })
 }
 
 // 拒绝已有链接及 Windows 目录联接，避免把配置或日志写到其他位置。
@@ -112,9 +131,12 @@ impl Storage for Portable {
         }
     }
     fn save(&mut self, p: Preferences) -> io::Result<()> {
-        let theme = if p.dark { "dark" } else { "light" };
+        let theme = p.theme.id();
+        let backdrop = p.backdrop.id();
         let language = if p.english { "en-US" } else { "zh-CN" };
-        let text = format!("schema = 1\ntheme = \"{theme}\"\nlanguage = \"{language}\"\n");
+        let text = format!(
+            "schema = 1\ntheme = \"{theme}\"\nbackdrop = \"{backdrop}\"\nlanguage = \"{language}\"\n"
+        );
         self.temporary(text.as_bytes(), |temp| {
             // 未成功读取过的文件（包括未来版本）和外部修改都不能被默认设置覆盖。
             match (&self.loaded, self.read()) {
@@ -183,7 +205,8 @@ mod tests {
         let store = &mut Fixture::new("save").0;
         assert_eq!(store.load().unwrap(), Preferences::default());
         let p = Preferences {
-            dark: true,
+            theme: ThemePreset::Amethyst,
+            backdrop: BackdropStyle::Acrylic,
             english: true,
         };
         store.save(p).unwrap();
@@ -191,6 +214,39 @@ mod tests {
         store.check().unwrap();
         assert_eq!(fs::read_dir(&store.root).unwrap().count(), 1);
     }
+
+    #[test]
+    fn loads_legacy_three_key_settings_with_liquid_glass_default() {
+        let store = &mut Fixture::new("legacy").0;
+        fs::write(
+            store.settings(),
+            "schema = 1\ntheme = \"dark\"\nlanguage = \"zh-CN\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            store.load().unwrap(),
+            Preferences {
+                theme: ThemePreset::Obsidian,
+                backdrop: BackdropStyle::LiquidGlass,
+                english: false,
+            }
+        );
+
+        fs::write(
+            store.settings(),
+            "schema = 1\ntheme = \"light\"\nlanguage = \"en-US\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            store.load().unwrap(),
+            Preferences {
+                theme: ThemePreset::Frost,
+                backdrop: BackdropStyle::LiquidGlass,
+                english: true,
+            }
+        );
+    }
+
     #[test]
     fn preserve_unknown_config_and_external_edits() {
         let store = &mut Fixture::new("invalid").0;
@@ -198,6 +254,9 @@ mod tests {
             "schema = 2",
             "broken",
             "schema = 1\ntheme = 'dark'\nlanguage = 'fr'",
+            "schema = 1\ntheme = 'unknown'\nlanguage = 'zh-CN'",
+            "schema = 1\ntheme = 'obsidian'\nbackdrop = 'blur'\nlanguage = 'zh-CN'",
+            "schema = 1\ntheme = 'obsidian'\nlanguage = 'zh-CN'\nextra = true",
         ] {
             fs::write(store.settings(), text).unwrap();
             assert!(store.load().is_err());
