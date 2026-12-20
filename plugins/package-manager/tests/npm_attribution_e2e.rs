@@ -1,0 +1,479 @@
+use nexora_core::{
+    CommandContribution, PluginKind, PluginManifest, PluginRegistry, RuntimeKind,
+    ServiceContribution, ViewContribution,
+};
+use nexora_host::{HostError, PluginHost};
+use nexora_plugin_environment::{EnvironmentManagerPlugin, PLUGIN_ID as ENV_PLUGIN_ID};
+use nexora_plugin_packages::{
+    COMMAND_PACKAGES_REFRESH, PLUGIN_ID as PACKAGES_PLUGIN_ID, PackageManagerPlugin,
+    SERVICE_PACKAGES_LIST, VIEW_PACKAGES,
+};
+use nexora_plugin_runtime::{
+    PLUGIN_ID as RUNTIME_PLUGIN_ID, RuntimeManagerPlugin, SidecarVersionProbe,
+};
+use nexora_protocol::{ErrorCode, PROTOCOL_VERSION, UI_SCHEMA_VERSION};
+use nexora_provider_npm::{NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
+use nexora_runtime_builtin::BuiltinRuntime;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 退出作用域时自动删除的合成测试目录（仅删除本测试创建的唯一目录）。
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("nexora-step5-{label}-{pid}-{seq}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("创建临时测试目录失败");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("创建父目录失败");
+    }
+    fs::write(path, content).expect("写入测试文件失败");
+}
+
+fn create_synthetic_node(root: &Path, version: &str, packages: &[(&str, &str)]) {
+    fs::create_dir_all(root).expect("创建 Node 目录失败");
+    #[cfg(windows)]
+    {
+        write_file(&root.join("node.exe"), "synthetic");
+        write_file(&root.join("npm.cmd"), "synthetic");
+    }
+    #[cfg(not(windows))]
+    {
+        write_file(&root.join("node"), "synthetic");
+        write_file(&root.join("npm"), "synthetic");
+    }
+    write_file(&root.join(".nexora-node-version"), &format!("v{version}\n"));
+    let nm = root.join("node_modules");
+    fs::create_dir_all(&nm).expect("创建 node_modules 失败");
+    // 放入 .bin 干扰项，采集时必须忽略。
+    write_file(&nm.join(".bin").join("tsc"), "shim");
+    for (name, pkg_ver) in packages {
+        let pkg_dir = nm.join(name);
+        let body = json!({ "name": name, "version": pkg_ver }).to_string();
+        write_file(&pkg_dir.join("package.json"), &body);
+    }
+}
+
+fn create_orphan_npm_prefix(root: &Path, packages: &[(&str, &str)]) {
+    fs::create_dir_all(root).expect("创建孤儿 npm 目录失败");
+    #[cfg(windows)]
+    write_file(&root.join("npm.cmd"), "synthetic");
+    #[cfg(not(windows))]
+    write_file(&root.join("npm"), "synthetic");
+    let nm = root.join("node_modules");
+    fs::create_dir_all(&nm).expect("创建 node_modules 失败");
+    for (name, pkg_ver) in packages {
+        let pkg_dir = nm.join(name);
+        let body = json!({ "name": name, "version": pkg_ver }).to_string();
+        write_file(&pkg_dir.join("package.json"), &body);
+    }
+}
+
+fn env_manifest() -> PluginManifest {
+    PluginManifest {
+        id: ENV_PLUGIN_ID.to_owned(),
+        name: "Environment Manager".to_owned(),
+        version: "0.1.0".to_owned(),
+        kind: PluginKind::Feature,
+        protocol: PROTOCOL_VERSION,
+        ui_schema: UI_SCHEMA_VERSION,
+        runtime: RuntimeKind::Builtin,
+        activation_events: vec!["onService:env.path.resolve".to_owned()],
+        allowed_services: Vec::new(),
+        views: Vec::new(),
+        commands: Vec::new(),
+        services: vec![ServiceContribution {
+            id: "env.path.resolve".to_owned(),
+            version: "1.0.0".to_owned(),
+        }],
+    }
+}
+
+fn runtime_manifest() -> PluginManifest {
+    PluginManifest {
+        id: RUNTIME_PLUGIN_ID.to_owned(),
+        name: "Runtime Manager".to_owned(),
+        version: "0.1.0".to_owned(),
+        kind: PluginKind::Feature,
+        protocol: PROTOCOL_VERSION,
+        ui_schema: UI_SCHEMA_VERSION,
+        runtime: RuntimeKind::Builtin,
+        activation_events: vec!["onService:runtime.node.list".to_owned()],
+        allowed_services: vec!["env.path.resolve".to_owned()],
+        views: Vec::new(),
+        commands: Vec::new(),
+        services: vec![ServiceContribution {
+            id: "runtime.node.list".to_owned(),
+            version: "1.0.0".to_owned(),
+        }],
+    }
+}
+
+fn npm_manifest() -> PluginManifest {
+    PluginManifest {
+        id: NPM_PLUGIN_ID.to_owned(),
+        name: "npm Provider".to_owned(),
+        version: "0.1.0".to_owned(),
+        kind: PluginKind::Provider,
+        protocol: PROTOCOL_VERSION,
+        ui_schema: UI_SCHEMA_VERSION,
+        runtime: RuntimeKind::Builtin,
+        activation_events: vec!["onService:provider.npm.list".to_owned()],
+        allowed_services: vec![
+            "runtime.node.list".to_owned(),
+            "env.path.resolve".to_owned(),
+        ],
+        views: Vec::new(),
+        commands: Vec::new(),
+        services: vec![ServiceContribution {
+            id: "provider.npm.list".to_owned(),
+            version: "1.0.0".to_owned(),
+        }],
+    }
+}
+
+fn packages_manifest() -> PluginManifest {
+    PluginManifest {
+        id: PACKAGES_PLUGIN_ID.to_owned(),
+        name: "Package Manager".to_owned(),
+        version: "0.1.0".to_owned(),
+        kind: PluginKind::Feature,
+        protocol: PROTOCOL_VERSION,
+        ui_schema: UI_SCHEMA_VERSION,
+        runtime: RuntimeKind::Builtin,
+        activation_events: vec![
+            format!("onView:{VIEW_PACKAGES}"),
+            format!("onService:{SERVICE_PACKAGES_LIST}"),
+        ],
+        allowed_services: vec!["provider.npm.list".to_owned()],
+        views: vec![ViewContribution {
+            id: VIEW_PACKAGES.to_owned(),
+            title: "软件包管理".to_owned(),
+        }],
+        commands: vec![CommandContribution {
+            id: COMMAND_PACKAGES_REFRESH.to_owned(),
+            title: "刷新软件包".to_owned(),
+        }],
+        services: vec![ServiceContribution {
+            id: SERVICE_PACKAGES_LIST.to_owned(),
+            version: "1.0.0".to_owned(),
+        }],
+    }
+}
+
+fn build_host(path_dirs: Option<Vec<PathBuf>>, with_runtime: bool) -> PluginHost {
+    let mut registry = PluginRegistry::new();
+    let builtin = BuiltinRuntime::new();
+
+    registry.register(packages_manifest()).expect("注册包插件");
+    builtin.register_handler(PACKAGES_PLUGIN_ID, Arc::new(PackageManagerPlugin));
+
+    registry.register(npm_manifest()).expect("注册 npm 插件");
+    builtin.register_handler(NPM_PLUGIN_ID, Arc::new(NpmProviderPlugin));
+
+    if let Some(dirs) = path_dirs {
+        registry.register(env_manifest()).expect("注册环境插件");
+        builtin.register_handler(
+            ENV_PLUGIN_ID,
+            Arc::new(EnvironmentManagerPlugin::with_path_entries(dirs)),
+        );
+    }
+
+    if with_runtime {
+        registry
+            .register(runtime_manifest())
+            .expect("注册运行时插件");
+        builtin.register_handler(
+            RUNTIME_PLUGIN_ID,
+            Arc::new(RuntimeManagerPlugin::with_probe(Arc::new(
+                SidecarVersionProbe,
+            ))),
+        );
+    }
+
+    PluginHost::new(registry, Some(Arc::new(builtin)), None)
+}
+
+#[tokio::test]
+async fn dual_nodejs_traces_exact_package_ownership_and_path_priority() {
+    let tmp = TempDir::new("dual");
+    let node20 = tmp.path().join("node-v20");
+    let node22 = tmp.path().join("node-v22");
+    create_synthetic_node(
+        &node20,
+        "20.19.0",
+        &[("typescript", "5.8.2"), ("@biomejs/biome", "1.9.4")],
+    );
+    create_synthetic_node(
+        &node22,
+        "22.14.0",
+        &[("typescript", "5.9.0"), ("pnpm", "10.6.0")],
+    );
+
+    let host = build_host(Some(vec![node20, node22]), true);
+    let out = host
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({}),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("查询双 Node.js 应成功");
+
+    assert_eq!(out["warnings"].as_array().expect("warnings 数组").len(), 0);
+    let rows = out["rows"].as_array().expect("rows 数组");
+    assert_eq!(rows.len(), 4, "应恰好返回 4 个包并忽略 .bin");
+
+    // 按 (path_index, name, version) 排序后顺序确定。
+    assert_eq!(rows[0]["name"], "@biomejs/biome");
+    assert_eq!(rows[0]["version"], "1.9.4");
+    assert_eq!(rows[0]["runtime_id"], "node:20.19.0:node-v20");
+    assert_eq!(rows[0]["runtime"], "node@20.19.0");
+    assert_eq!(rows[0]["attribution"], "matched");
+    assert_eq!(rows[0]["path_index"], 0);
+    assert_eq!(rows[0]["active"], true);
+
+    assert_eq!(rows[1]["name"], "typescript");
+    assert_eq!(rows[1]["version"], "5.8.2");
+    assert_eq!(rows[1]["runtime_id"], "node:20.19.0:node-v20");
+    assert_eq!(rows[1]["path_index"], 0);
+    assert_eq!(rows[1]["active"], true);
+
+    assert_eq!(rows[2]["name"], "pnpm");
+    assert_eq!(rows[2]["version"], "10.6.0");
+    assert_eq!(rows[2]["runtime_id"], "node:22.14.0:node-v22");
+    assert_eq!(rows[2]["path_index"], 1);
+    assert_eq!(rows[2]["active"], false);
+
+    assert_eq!(rows[3]["name"], "typescript");
+    assert_eq!(rows[3]["version"], "5.9.0");
+    assert_eq!(rows[3]["runtime_id"], "node:22.14.0:node-v22");
+    assert_eq!(rows[3]["runtime"], "node@22.14.0");
+    assert_eq!(rows[3]["path_index"], 1);
+    assert_eq!(rows[3]["active"], false);
+
+    let unique_ids: HashSet<&str> = rows
+        .iter()
+        .map(|r| r["id"].as_str().expect("id 字符串"))
+        .collect();
+    assert_eq!(unique_ids.len(), 4, "重复包名在不同运行时下必须具有唯一 ID");
+
+    // 确认所有插件均通过按需激活只启动了一次。
+    for snap in host.plugin_snapshots() {
+        assert_eq!(
+            snap.activation_count, 1,
+            "插件 {} 应仅激活一次",
+            snap.plugin_id
+        );
+    }
+
+    host.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn missing_runtime_service_never_misattributes_packages() {
+    let tmp = TempDir::new("no-runtime");
+    let node20 = tmp.path().join("node-v20");
+    let node22 = tmp.path().join("node-v22");
+    create_synthetic_node(&node20, "20.19.0", &[("typescript", "5.8.2")]);
+    create_synthetic_node(&node22, "22.14.0", &[("pnpm", "10.6.0")]);
+
+    let host = build_host(Some(vec![node20, node22]), false);
+    let out = host
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({}),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("缺少 runtime 服务时应降级返回");
+
+    let warnings: Vec<&str> = out["warnings"]
+        .as_array()
+        .expect("warnings 数组")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        warnings.contains(&"runtime_unavailable"),
+        "应包含 runtime_unavailable 警告：{warnings:?}"
+    );
+
+    let rows = out["rows"].as_array().expect("rows 数组");
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(row["runtime"].is_null(), "禁止虚构 runtime 归属");
+        assert!(row["runtime_id"].is_null(), "禁止虚构 runtime_id 归属");
+        assert_eq!(row["attribution"], "unknown");
+    }
+
+    host.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn orphan_npm_prefix_without_matching_node_marks_runtime_unknown() {
+    let tmp = TempDir::new("orphan");
+    let node20 = tmp.path().join("node-v20");
+    let orphan = tmp.path().join("orphan-npm");
+    create_synthetic_node(&node20, "20.19.0", &[("typescript", "5.8.2")]);
+    create_orphan_npm_prefix(&orphan, &[("eslint", "9.20.0")]);
+
+    let host = build_host(Some(vec![node20, orphan]), true);
+    let out = host
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({}),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("含孤儿 npm 前缀时应成功返回并显式标记未知");
+
+    let warnings: Vec<&str> = out["warnings"]
+        .as_array()
+        .expect("warnings 数组")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        warnings.contains(&"orphan_npm_prefix"),
+        "应报告 orphan_npm_prefix：{warnings:?}"
+    );
+
+    let rows = out["rows"].as_array().expect("rows 数组");
+    assert_eq!(rows.len(), 2);
+
+    let ts = rows
+        .iter()
+        .find(|r| r["name"] == "typescript")
+        .expect("typescript 行");
+    assert_eq!(ts["runtime_id"], "node:20.19.0:node-v20");
+    assert_eq!(ts["attribution"], "matched");
+
+    let eslint = rows
+        .iter()
+        .find(|r| r["name"] == "eslint")
+        .expect("eslint 行");
+    assert!(eslint["runtime"].is_null());
+    assert!(eslint["runtime_id"].is_null());
+    assert_eq!(eslint["attribution"], "unknown");
+    assert!(
+        eslint["id"]
+            .as_str()
+            .expect("id")
+            .starts_with("npm:global:unknown:orphan-npm:")
+    );
+
+    host.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn unreachable_providers_return_error_instead_of_fake_empty_list() {
+    // 场景 A：runtime 和 environment 均缺失。
+    let host_none = build_host(None, false);
+    let err_none = host_none
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({}),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("所有上游不可用时禁止返回空成功");
+    assert!(
+        matches!(err_none, HostError::Rpc(ref rpc) if rpc.error_code() == ErrorCode::ServiceUnavailable),
+        "预期 -32001，实际：{err_none:?}"
+    );
+    host_none.shutdown_all(Duration::from_secs(2)).await;
+
+    // 场景 B：仅注册 runtime，缺少 environment，两者最终都无法访问数据源。
+    let host_no_env = build_host(None, true);
+    let err_no_env = host_no_env
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({}),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("env 缺失导致 runtime 退化为空时禁止返回伪空成功");
+    assert!(
+        matches!(err_no_env, HostError::Rpc(ref rpc) if rpc.error_code() == ErrorCode::ServiceUnavailable),
+        "预期 -32001，实际：{err_no_env:?}"
+    );
+    host_no_env.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn environment_service_rejects_path_traversal_and_never_exposes_other_env_vars() {
+    let tmp = TempDir::new("env-sec");
+    let node20 = tmp.path().join("node-v20");
+    create_synthetic_node(&node20, "20.19.0", &[]);
+
+    let host = build_host(Some(vec![node20]), false);
+
+    for bad_input in [
+        json!({ "names": ["../node"] }),
+        json!({ "names": [r"C:\Windows\System32\cmd.exe"] }),
+        json!({ "names": [] }),
+    ] {
+        let err = host
+            .invoke_service(
+                "env.path.resolve",
+                "^1.0",
+                bad_input,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("非法 names 必须被拒绝");
+        assert!(
+            matches!(err, HostError::Rpc(ref rpc) if rpc.error_code() == ErrorCode::InvalidParams),
+            "预期 -32602，实际：{err:?}"
+        );
+    }
+
+    let ok = host
+        .invoke_service(
+            "env.path.resolve",
+            "^1.0",
+            json!({ "names": ["node"] }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("合法 bare 名称应成功");
+    let obj = ok.as_object().expect("结果必须是对象");
+    assert_eq!(obj.len(), 1, "只允许包含 entries 字段");
+    assert!(obj.contains_key("entries"));
+    assert_eq!(obj["entries"].as_array().expect("entries 数组").len(), 1);
+
+    host.shutdown_all(Duration::from_secs(2)).await;
+}

@@ -1,0 +1,19 @@
+[package]
+name = "nexora-plugin-packages"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexora-sdk.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+nexora-core.workspace = true
+nexora-host.workspace = true
+nexora-plugin-environment.workspace = true
+nexora-plugin-runtime.workspace = true
+nexora-protocol.workspace = true
+nexora-provider-npm.workspace = true
+nexora-runtime-builtin.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
