@@ -700,3 +700,149 @@ async fn outdated_and_confirmed_mutations_route_safely_per_installation() {
 
     host.shutdown_all(Duration::from_secs(2)).await;
 }
+
+struct FixedGlobalRootRunner {
+    global_root: PathBuf,
+}
+
+impl NpmCommandRunner for FixedGlobalRootRunner {
+    fn global_root(&self, _npm_bin: &Path, _node_dir: Option<&Path>) -> Option<PathBuf> {
+        Some(self.global_root.clone())
+    }
+
+    fn outdated_json(
+        &self,
+        _npm_bin: &Path,
+        _node_dir: Option<&Path>,
+        _timeout: Duration,
+    ) -> Result<Value, String> {
+        Ok(json!({
+            "npm": { "current": "11.6.2", "wanted": "11.7.0", "latest": "11.7.0" },
+            "corepack": { "current": "0.34.2", "wanted": "0.35.0", "latest": "0.35.0" },
+            "typescript": { "current": "5.8.2", "wanted": "5.9.0", "latest": "5.9.0" }
+        }))
+    }
+
+    fn run_mutation(
+        &self,
+        _npm_bin: &Path,
+        _node_dir: Option<&Path>,
+        _args: &[String],
+        _timeout: Duration,
+    ) -> Result<String, String> {
+        Ok("ok".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn separated_global_prefix_ignores_node_bundled_dir_and_avoids_false_orphan() {
+    let tmp = TempDir::new("separated-prefix");
+    let node24 = tmp.path().join("nvm4w-nodejs");
+    // 模拟 Windows nvm4w / MSI：Node 目录内含内置 npm / corepack，用户全局包在独立目录。
+    create_synthetic_node(
+        &node24,
+        "24.11.1",
+        &[("npm", "11.6.2"), ("corepack", "0.34.2")],
+    );
+    let user_global_nm = tmp.path().join("user-global").join("node_modules");
+    write_file(
+        &user_global_nm.join("typescript").join("package.json"),
+        &json!({ "name": "typescript", "version": "5.8.2" }).to_string(),
+    );
+    write_file(
+        &user_global_nm.join("pnpm").join("package.json"),
+        &json!({ "name": "pnpm", "version": "10.6.0" }).to_string(),
+    );
+
+    let runner = Arc::new(FixedGlobalRootRunner {
+        global_root: user_global_nm,
+    });
+    let host = build_host_with_runner(Some(vec![node24]), true, Some(runner));
+
+    let out = host
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({}),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("分离式全局前缀查询应成功");
+
+    assert_eq!(
+        out["warnings"].as_array().expect("warnings 数组").len(),
+        0,
+        "已归属 Node 运行时目录绝不能误报 orphan_npm_prefix：{out}"
+    );
+    let installations = out["installations"].as_array().expect("installations 数组");
+    assert_eq!(installations.len(), 1, "只应保留 1 个 Node 24.11.1 环境");
+    assert_eq!(installations[0]["label"], "Node 24.11.1");
+
+    let names: Vec<&str> = out["rows"]
+        .as_array()
+        .expect("rows 数组")
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["pnpm", "typescript"]);
+
+    host.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn colocated_node_root_excludes_bundled_npm_and_corepack() {
+    let tmp = TempDir::new("colocated-bundled");
+    let node20 = tmp.path().join("node-v20");
+    create_synthetic_node(
+        &node20,
+        "20.19.0",
+        &[
+            ("npm", "10.8.2"),
+            ("corepack", "0.31.0"),
+            ("typescript", "5.8.2"),
+        ],
+    );
+
+    let runner = Arc::new(FixedGlobalRootRunner {
+        global_root: node20.join("node_modules"),
+    });
+    let host = build_host_with_runner(Some(vec![node20]), true, Some(runner));
+
+    let out = host
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({}),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("单目录 Node 安装查询应成功");
+
+    assert_eq!(out["warnings"].as_array().expect("warnings 数组").len(), 0);
+    let names: Vec<&str> = out["rows"]
+        .as_array()
+        .expect("rows 数组")
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["typescript"]);
+
+    let outdated = host
+        .invoke_service(
+            SERVICE_PACKAGES_OUTDATED,
+            "^1.0",
+            json!({}),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("outdated 查询应成功");
+    let outdated_names: Vec<&str> = outdated["updates"]
+        .as_array()
+        .expect("updates 数组")
+        .iter()
+        .filter_map(|u| u["name"].as_str())
+        .collect();
+    assert_eq!(outdated_names, vec!["typescript"]);
+
+    host.shutdown_all(Duration::from_secs(2)).await;
+}

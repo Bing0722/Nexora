@@ -34,6 +34,8 @@ pub const SERVICE_PROVIDER_NPM_UPGRADE: &str = "provider.npm.upgrade";
 const MAX_PACKAGE_JSON_BYTES: u64 = 256 * 1024;
 const MAX_CMD_OUTPUT_BYTES: u64 = 512 * 1024;
 const MAX_PACKAGE_NAME_LEN: usize = 214;
+/// Node.js 安装目录自带的运行时组件包名，不应混入用户全局软件包列表。
+const NODE_BUNDLED_PACKAGES: &[&str] = &["npm", "corepack"];
 const ROOT_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const OUTDATED_TIMEOUT: Duration = Duration::from_secs(20);
 const MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -440,6 +442,8 @@ impl NpmProviderPlugin {
         let mut runtime_env_unavailable = false;
         let mut runtimes_by_root: HashMap<String, Vec<RuntimeRef>> = HashMap::new();
         let mut roots_by_key: HashMap<String, CandidateRoot> = HashMap::new();
+        let mut known_runtime_dirs: HashSet<String> = HashSet::new();
+        let mut known_runtime_npm_bins: HashSet<String> = HashSet::new();
 
         match ctx.invoke_service("runtime.node.list", "^1.0", json!({})) {
             Ok(val) => {
@@ -495,6 +499,24 @@ impl NpmProviderPlugin {
                             nm_paths.push(PathBuf::from(nm_raw));
                         }
 
+                        if !nm_paths.is_empty() {
+                            if let Some(ref root_raw) = node_root {
+                                known_runtime_dirs.insert(normalize_path_key(Path::new(root_raw)));
+                            }
+                            if let Some(ref bin_raw) = node_bin
+                                && let Some(parent) = Path::new(bin_raw).parent()
+                            {
+                                known_runtime_dirs.insert(normalize_path_key(parent));
+                            }
+                            if let Some(ref npm_raw) = npm_bin {
+                                let npm_path = Path::new(npm_raw);
+                                known_runtime_npm_bins.insert(normalize_path_key(npm_path));
+                                if let Some(parent) = npm_path.parent() {
+                                    known_runtime_dirs.insert(normalize_path_key(parent));
+                                }
+                            }
+                        }
+
                         for nm_path in nm_paths {
                             let key = normalize_path_key(&nm_path);
                             upsert_root(
@@ -539,6 +561,14 @@ impl NpmProviderPlugin {
                             continue;
                         };
                         let npm_path = entry.get("path").and_then(Value::as_str).map(str::to_owned);
+                        // 若该目录或 npm 可执行文件已归属某个已知 Node 运行时，跳过将其同级 node_modules 误报为孤儿前缀。
+                        let dir_key = normalize_path_key(Path::new(dir_raw));
+                        let npm_known = npm_path.as_deref().is_some_and(|p| {
+                            known_runtime_npm_bins.contains(&normalize_path_key(Path::new(p)))
+                        });
+                        if known_runtime_dirs.contains(&dir_key) || npm_known {
+                            continue;
+                        }
                         let path_index = entry.get("path_index").and_then(Value::as_u64);
                         let active = entry
                             .get("active")
@@ -678,7 +708,9 @@ impl NpmProviderPlugin {
                 .map(str::to_owned)
                 .unwrap_or_else(|| unknown_prefix_scope(&root.path, root_idx));
 
-            let (packages, had_skipped_meta) = scan_node_modules_dir(&root.path, ctx)?;
+            let skip_bundled = is_bundled_node_modules_root(&root.path, matched);
+            let (packages, had_skipped_meta) =
+                scan_node_modules_dir(&root.path, skip_bundled, ctx)?;
             if had_skipped_meta {
                 push_warning("package_metadata_skipped");
             }
@@ -827,6 +859,7 @@ impl NpmProviderPlugin {
             if !checked_npm.insert(npm_key) {
                 continue;
             }
+            let skip_bundled = is_bundled_node_modules_root(&root.path, matched);
             let node_dir_path = node_dir.as_deref().map(Path::new);
             match self
                 .runner
@@ -834,6 +867,9 @@ impl NpmProviderPlugin {
             {
                 Ok(Value::Object(map)) => {
                     for (name, meta) in map {
+                        if skip_bundled && is_bundled_package_name(&name) {
+                            continue;
+                        }
                         let current = meta
                             .get("current")
                             .and_then(Value::as_str)
@@ -1145,8 +1181,47 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
+fn is_bundled_package_name(name: &str) -> bool {
+    NODE_BUNDLED_PACKAGES
+        .iter()
+        .any(|bundled| bundled.eq_ignore_ascii_case(name))
+}
+
+fn is_bundled_node_modules_root(root: &Path, matched: Option<&Vec<RuntimeRef>>) -> bool {
+    let root_key = normalize_path_key(root);
+    if let Some(list) = matched {
+        for rt in list {
+            if let Some(ref rt_root_raw) = rt.root {
+                let rt_root = Path::new(rt_root_raw);
+                if normalize_path_key(&rt_root.join("node_modules")) == root_key {
+                    return true;
+                }
+                if let Some(parent) = rt_root.parent()
+                    && normalize_path_key(&parent.join("lib").join("node_modules")) == root_key
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(parent) = root.parent() {
+        #[cfg(windows)]
+        let node_names = ["node.exe", "node"];
+        #[cfg(not(windows))]
+        let node_names = ["node"];
+        if node_names
+            .iter()
+            .any(|name| fs::metadata(parent.join(name)).is_ok_and(|meta| meta.is_file()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn scan_node_modules_dir(
     root: &Path,
+    skip_bundled_runtime_pkgs: bool,
     ctx: &PluginContext,
 ) -> Result<(Vec<ScannedPackage>, bool), RpcError> {
     let Ok(root_meta) = fs::symlink_metadata(root) else {
@@ -1172,6 +1247,9 @@ fn scan_node_modules_dir(
             continue;
         };
         if name_str.is_empty() || name_str.starts_with('.') {
+            continue;
+        }
+        if skip_bundled_runtime_pkgs && is_bundled_package_name(name_str) {
             continue;
         }
         let entry_path = entry.path();
