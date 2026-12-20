@@ -14,6 +14,7 @@ nexora-protocol.workspace = true
 nexora-provider-npm.workspace = true
 nexora-provider-pnpm.workspace = true
 nexora-provider-cargo.workspace = true
+nexora-provider-vcpkg.workspace = true
 nexora-runtime.workspace = true
 nexora-runtime-builtin.workspace = true
 nexora-runtime-process.workspace = true

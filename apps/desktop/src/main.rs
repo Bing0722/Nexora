@@ -20,6 +20,7 @@ use nexora_protocol::{ErrorCode, PROTOCOL_VERSION, UI_SCHEMA_VERSION};
 use nexora_provider_cargo::{CargoProviderPlugin, PLUGIN_ID as CARGO_PLUGIN_ID};
 use nexora_provider_npm::{NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
 use nexora_provider_pnpm::{PLUGIN_ID as PNPM_PLUGIN_ID, PnpmProviderPlugin};
+use nexora_provider_vcpkg::{PLUGIN_ID as VCPKG_PLUGIN_ID, VcpkgProviderPlugin};
 use nexora_runtime_builtin::BuiltinRuntime;
 use nexora_runtime_process::ProcessRuntime;
 use serde_json::json;
@@ -36,6 +37,7 @@ struct DesktopPackagesExecutor {
     npm_plugin: Arc<NpmProviderPlugin>,
     pnpm_plugin: Arc<PnpmProviderPlugin>,
     cargo_plugin: Arc<CargoProviderPlugin>,
+    vcpkg_plugin: Arc<VcpkgProviderPlugin>,
     runtime: Mutex<Option<Runtime>>,
 }
 
@@ -80,6 +82,11 @@ impl DesktopPackagesExecutor {
                     "provider.cargo.install".to_owned(),
                     "provider.cargo.uninstall".to_owned(),
                     "provider.cargo.upgrade".to_owned(),
+                    "provider.vcpkg.list".to_owned(),
+                    "provider.vcpkg.outdated".to_owned(),
+                    "provider.vcpkg.install".to_owned(),
+                    "provider.vcpkg.uninstall".to_owned(),
+                    "provider.vcpkg.upgrade".to_owned(),
                 ],
                 views: vec![ViewContribution {
                     id: VIEW_PACKAGES.to_owned(),
@@ -243,6 +250,46 @@ impl DesktopPackagesExecutor {
 
         registry
             .register(PluginManifest {
+                id: VCPKG_PLUGIN_ID.to_owned(),
+                name: "vcpkg Provider".to_owned(),
+                version: "0.1.0".to_owned(),
+                kind: PluginKind::Provider,
+                protocol: PROTOCOL_VERSION,
+                ui_schema: UI_SCHEMA_VERSION,
+                runtime: RuntimeKind::Builtin,
+                activation_events: vec!["onService:provider.vcpkg.list".to_owned()],
+                allowed_services: vec!["env.path.resolve".to_owned()],
+                views: Vec::new(),
+                commands: Vec::new(),
+                services: vec![
+                    ServiceContribution {
+                        id: "provider.vcpkg.list".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.vcpkg.outdated".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.vcpkg.install".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.vcpkg.uninstall".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.vcpkg.upgrade".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                ],
+            })
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let vcpkg_plugin = Arc::new(VcpkgProviderPlugin::system());
+        builtin.register_handler(VCPKG_PLUGIN_ID, Arc::clone(&vcpkg_plugin) as _);
+
+        registry
+            .register(PluginManifest {
                 id: ENV_PLUGIN_ID.to_owned(),
                 name: "Environment Manager".to_owned(),
                 version: "0.1.0".to_owned(),
@@ -294,6 +341,7 @@ impl DesktopPackagesExecutor {
             npm_plugin,
             pnpm_plugin,
             cargo_plugin,
+            vcpkg_plugin,
             runtime: Mutex::new(Some(runtime)),
         })
     }
@@ -404,6 +452,7 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
                     "npm_bin": request.npm_bin,
                     "pnpm_bin": request.npm_bin,
                     "cargo_bin": request.npm_bin,
+                    "vcpkg_bin": request.npm_bin,
                     "spec": request.target,
                     "confirmed": true
                 }),
@@ -415,6 +464,7 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
                     "npm_bin": request.npm_bin,
                     "pnpm_bin": request.npm_bin,
                     "cargo_bin": request.npm_bin,
+                    "vcpkg_bin": request.npm_bin,
                     "name": request.target,
                     "confirmed": true
                 }),
@@ -426,6 +476,7 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
                     "npm_bin": request.npm_bin,
                     "pnpm_bin": request.npm_bin,
                     "cargo_bin": request.npm_bin,
+                    "vcpkg_bin": request.npm_bin,
                     "name": request.target,
                     "target_version": request.target_version,
                     "confirmed": true
@@ -459,7 +510,8 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
                 };
                 let is_pkg_provider = snap.plugin_id == NPM_PLUGIN_ID
                     || snap.plugin_id == PNPM_PLUGIN_ID
-                    || snap.plugin_id == CARGO_PLUGIN_ID;
+                    || snap.plugin_id == CARGO_PLUGIN_ID
+                    || snap.plugin_id == VCPKG_PLUGIN_ID;
                 PluginRuntimeInfo {
                     plugin_id: snap.plugin_id,
                     name: snap.name,
@@ -492,6 +544,10 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
         let cargo_cfg = configs.get(CARGO_PLUGIN_ID).cloned().unwrap_or_default();
         self.cargo_plugin
             .update_runtime_config(cargo_cfg.proxy, cargo_cfg.custom_dirs);
+
+        let vcpkg_cfg = configs.get(VCPKG_PLUGIN_ID).cloned().unwrap_or_default();
+        self.vcpkg_plugin
+            .update_runtime_config(vcpkg_cfg.proxy, vcpkg_cfg.custom_dirs);
 
         let snapshots = self.host.plugin_snapshots();
         for snap in snapshots {

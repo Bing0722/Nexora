@@ -21,6 +21,8 @@ pub const PACKAGE_PROVIDER_NPM: &str = "npm";
 pub const PACKAGE_PROVIDER_PNPM: &str = "pnpm";
 /// Cargo 提供者稳定标识。
 pub const PACKAGE_PROVIDER_CARGO: &str = "cargo";
+/// vcpkg 提供者稳定标识。
+pub const PACKAGE_PROVIDER_VCPKG: &str = "vcpkg";
 /// 默认软件包作用域标识。
 pub const DEFAULT_PACKAGES_SCOPE: &str = "global";
 

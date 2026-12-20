@@ -18,6 +18,9 @@ use nexora_provider_cargo::{
 };
 use nexora_provider_npm::{NpmCommandRunner, NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
 use nexora_provider_pnpm::{PLUGIN_ID as PNPM_PLUGIN_ID, PnpmCommandRunner, PnpmProviderPlugin};
+use nexora_provider_vcpkg::{
+    PLUGIN_ID as VCPKG_PLUGIN_ID, VcpkgCommandRunner, VcpkgProviderPlugin,
+};
 use nexora_runtime_builtin::BuiltinRuntime;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -252,6 +255,11 @@ fn packages_manifest() -> PluginManifest {
             "provider.cargo.install".to_owned(),
             "provider.cargo.uninstall".to_owned(),
             "provider.cargo.upgrade".to_owned(),
+            "provider.vcpkg.list".to_owned(),
+            "provider.vcpkg.outdated".to_owned(),
+            "provider.vcpkg.install".to_owned(),
+            "provider.vcpkg.uninstall".to_owned(),
+            "provider.vcpkg.upgrade".to_owned(),
         ],
         views: vec![ViewContribution {
             id: VIEW_PACKAGES.to_owned(),
@@ -1335,6 +1343,206 @@ async fn cargo_provider_lists_crates2_checks_outdated_and_runs_confirmed_mutatio
                 "cargo-binstall"
             ],
             vec!["uninstall", "--", "cargo-update"],
+        ]
+    );
+
+    host.shutdown_all(Duration::from_secs(2)).await;
+}
+
+struct RecordingVcpkgRunner {
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl VcpkgCommandRunner for RecordingVcpkgRunner {
+    fn version(&self, _vcpkg_bin: &Path) -> Option<String> {
+        Some("2026-10-29".to_owned())
+    }
+
+    fn run_mutation(
+        &self,
+        _vcpkg_bin: &Path,
+        _vcpkg_root: Option<&Path>,
+        args: &[String],
+        _timeout: Duration,
+    ) -> Result<String, String> {
+        self.calls.lock().expect("lock").push(args.to_vec());
+        Ok("ok".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn vcpkg_provider_lists_status_checks_port_updates_and_runs_confirmed_mutations() {
+    let tmp = TempDir::new("vcpkg-e2e");
+    let vcpkg_root = tmp.path().join("vcpkg");
+    fs::create_dir_all(&vcpkg_root).expect("创建 vcpkg 根目录");
+    write_file(&vcpkg_root.join(".vcpkg-root"), "");
+    #[cfg(windows)]
+    write_file(&vcpkg_root.join("vcpkg.exe"), "synthetic");
+    #[cfg(not(windows))]
+    write_file(&vcpkg_root.join("vcpkg"), "synthetic");
+
+    let status = "\
+Package: fmt\n\
+Version: 12.1.0\n\
+Architecture: x64-windows\n\
+Status: install ok installed\n\
+\n\
+Package: fmt\n\
+Feature: extra\n\
+Architecture: x64-windows\n\
+Status: install ok installed\n\
+\n\
+Package: zlib\n\
+Version: 1.3.1\n\
+Architecture: x64-windows\n\
+Status: install ok installed\n";
+    write_file(
+        &vcpkg_root.join("installed").join("vcpkg").join("status"),
+        status,
+    );
+    write_file(
+        &vcpkg_root.join("ports").join("fmt").join("vcpkg.json"),
+        &json!({ "name": "fmt", "version": "12.2.1", "license": "MIT" }).to_string(),
+    );
+    write_file(
+        &vcpkg_root.join("ports").join("zlib").join("vcpkg.json"),
+        &json!({ "name": "zlib", "version": "1.3.1", "license": "Zlib" }).to_string(),
+    );
+
+    let mut registry = PluginRegistry::new();
+    let builtin = BuiltinRuntime::new();
+    registry.register(packages_manifest()).expect("注册包插件");
+    builtin.register_handler(PACKAGES_PLUGIN_ID, Arc::new(PackageManagerPlugin));
+    registry.register(env_manifest()).expect("注册环境插件");
+    builtin.register_handler(
+        ENV_PLUGIN_ID,
+        Arc::new(EnvironmentManagerPlugin::with_path_entries(vec![
+            vcpkg_root,
+        ])),
+    );
+    registry
+        .register(PluginManifest {
+            id: VCPKG_PLUGIN_ID.to_owned(),
+            name: "vcpkg Provider".to_owned(),
+            version: "0.1.0".to_owned(),
+            kind: PluginKind::Provider,
+            protocol: PROTOCOL_VERSION,
+            ui_schema: UI_SCHEMA_VERSION,
+            runtime: RuntimeKind::Builtin,
+            activation_events: vec!["onService:provider.vcpkg.list".to_owned()],
+            allowed_services: vec!["env.path.resolve".to_owned()],
+            views: Vec::new(),
+            commands: Vec::new(),
+            services: vec![
+                ServiceContribution {
+                    id: "provider.vcpkg.list".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.vcpkg.outdated".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.vcpkg.install".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.vcpkg.uninstall".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.vcpkg.upgrade".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+            ],
+        })
+        .expect("注册 vcpkg 插件");
+    let runner = Arc::new(RecordingVcpkgRunner {
+        calls: Mutex::new(Vec::new()),
+    });
+    builtin.register_handler(
+        VCPKG_PLUGIN_ID,
+        Arc::new(VcpkgProviderPlugin::with_runner(runner.clone())),
+    );
+    let host = PluginHost::new(registry, Some(Arc::new(builtin)), None);
+
+    let listed = host
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({ "provider": "vcpkg" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("vcpkg list 应成功");
+    let rows = listed["rows"].as_array().expect("rows 数组");
+    assert_eq!(rows.len(), 2, "应跳过 feature 子条目");
+    assert_eq!(rows[0]["name"], "fmt:x64-windows");
+    assert_eq!(rows[0]["version"], "12.1.0");
+    assert_eq!(rows[1]["name"], "zlib:x64-windows");
+
+    let outdated = host
+        .invoke_service(
+            SERVICE_PACKAGES_OUTDATED,
+            "^1.0",
+            json!({ "provider": "vcpkg" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("vcpkg outdated 应成功");
+    let updates = outdated["updates"].as_array().expect("updates 数组");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["name"], "fmt:x64-windows");
+    assert_eq!(updates[0]["latest"], "12.2.1");
+
+    let vcpkg_bin = listed["installations"][0]["npm_bin"]
+        .as_str()
+        .expect("vcpkg_bin");
+    let denied = host
+        .invoke_service(
+            SERVICE_PACKAGES_INSTALL,
+            "^1.0",
+            json!({ "provider": "vcpkg", "vcpkg_bin": vcpkg_bin, "spec": "nlohmann-json:x64-windows", "confirmed": false }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("未确认 vcpkg 写操作必须拒绝");
+    assert!(
+        matches!(denied, HostError::Rpc(ref rpc) if rpc.error_code() == ErrorCode::PermissionDenied)
+    );
+
+    host.invoke_service(
+        SERVICE_PACKAGES_INSTALL,
+        "^1.0",
+        json!({ "provider": "vcpkg", "vcpkg_bin": vcpkg_bin, "spec": "nlohmann-json:x64-windows", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("vcpkg install 应成功");
+    host.invoke_service(
+        SERVICE_PACKAGES_UPGRADE,
+        "^1.0",
+        json!({ "provider": "vcpkg", "vcpkg_bin": vcpkg_bin, "name": "fmt:x64-windows", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("vcpkg upgrade 应成功");
+    host.invoke_service(
+        SERVICE_PACKAGES_UNINSTALL,
+        "^1.0",
+        json!({ "provider": "vcpkg", "vcpkg_bin": vcpkg_bin, "name": "zlib:x64-windows", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("vcpkg uninstall 应成功");
+
+    let recorded = runner.calls.lock().expect("lock").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            vec!["install", "nlohmann-json:x64-windows"],
+            vec!["upgrade", "--no-dry-run"],
+            vec!["remove", "zlib:x64-windows"],
         ]
     );
 

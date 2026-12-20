@@ -17,6 +17,7 @@ nexora-plugin-runtime.workspace = true
 nexora-provider-npm.workspace = true
 nexora-provider-pnpm.workspace = true
 nexora-provider-cargo.workspace = true
+nexora-provider-vcpkg.workspace = true
 nexora-plugin-packages.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync"] }

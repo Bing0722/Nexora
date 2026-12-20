@@ -21,6 +21,7 @@ use nexora_protocol::{PROTOCOL_VERSION, UI_SCHEMA_VERSION};
 use nexora_provider_cargo::{CargoProviderPlugin, PLUGIN_ID as CARGO_PLUGIN_ID};
 use nexora_provider_npm::{NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
 use nexora_provider_pnpm::{PLUGIN_ID as PNPM_PLUGIN_ID, PnpmProviderPlugin};
+use nexora_provider_vcpkg::{PLUGIN_ID as VCPKG_PLUGIN_ID, VcpkgProviderPlugin};
 use nexora_runtime_builtin::{BuiltinRuntime, TrustedPackagesModule, TrustedRuntimeStubModule};
 use nexora_runtime_process::ProcessRuntime;
 use nexora_ui_schema::{SchemaLimits, default_packages_allowlist, validate_page};
@@ -65,6 +66,8 @@ fn build_live_host(path_dirs: Vec<PathBuf>, no_runtime: bool) -> Result<PluginHo
                 "provider.pnpm.outdated".to_owned(),
                 "provider.cargo.list".to_owned(),
                 "provider.cargo.outdated".to_owned(),
+                "provider.vcpkg.list".to_owned(),
+                "provider.vcpkg.outdated".to_owned(),
             ],
             views: vec![ViewContribution {
                 id: VIEW_PACKAGES.to_owned(),
@@ -189,6 +192,38 @@ fn build_live_host(path_dirs: Vec<PathBuf>, no_runtime: bool) -> Result<PluginHo
         CargoProviderPlugin::default()
     };
     builtin.register_handler(CARGO_PLUGIN_ID, Arc::new(cargo_plugin));
+
+    registry
+        .register(PluginManifest {
+            id: VCPKG_PLUGIN_ID.to_owned(),
+            name: "vcpkg Provider".to_owned(),
+            version: "0.1.0".to_owned(),
+            kind: PluginKind::Provider,
+            protocol: PROTOCOL_VERSION,
+            ui_schema: UI_SCHEMA_VERSION,
+            runtime: RuntimeKind::Builtin,
+            activation_events: vec!["onService:provider.vcpkg.list".to_owned()],
+            allowed_services: vec!["env.path.resolve".to_owned()],
+            views: Vec::new(),
+            commands: Vec::new(),
+            services: vec![
+                ServiceContribution {
+                    id: "provider.vcpkg.list".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.vcpkg.outdated".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+            ],
+        })
+        .map_err(|err| format!("注册 vcpkg Provider 失败：{err}"))?;
+    let vcpkg_plugin = if path_dirs.is_empty() {
+        VcpkgProviderPlugin::system()
+    } else {
+        VcpkgProviderPlugin::default()
+    };
+    builtin.register_handler(VCPKG_PLUGIN_ID, Arc::new(vcpkg_plugin));
 
     let using_fixed_paths = !path_dirs.is_empty();
     let env_plugin = if using_fixed_paths {

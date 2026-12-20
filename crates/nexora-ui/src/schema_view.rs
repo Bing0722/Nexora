@@ -47,16 +47,18 @@ pub(super) enum PackageProviderId {
     Npm,
     Pnpm,
     Cargo,
+    Vcpkg,
 }
 
 impl PackageProviderId {
-    pub(super) const ALL: [Self; 3] = [Self::Npm, Self::Pnpm, Self::Cargo];
+    pub(super) const ALL: [Self; 4] = [Self::Npm, Self::Pnpm, Self::Cargo, Self::Vcpkg];
 
     pub(super) const fn id(self) -> &'static str {
         match self {
             Self::Npm => nexora_core::PACKAGE_PROVIDER_NPM,
             Self::Pnpm => nexora_core::PACKAGE_PROVIDER_PNPM,
             Self::Cargo => nexora_core::PACKAGE_PROVIDER_CARGO,
+            Self::Vcpkg => nexora_core::PACKAGE_PROVIDER_VCPKG,
         }
     }
 
@@ -65,6 +67,7 @@ impl PackageProviderId {
             Self::Npm => "nexora.provider-npm",
             Self::Pnpm => "nexora.provider-pnpm",
             Self::Cargo => "nexora.provider-cargo",
+            Self::Vcpkg => "nexora.provider-vcpkg",
         }
     }
 
@@ -73,6 +76,7 @@ impl PackageProviderId {
             "nexora.provider-npm" => Some(Self::Npm),
             "nexora.provider-pnpm" => Some(Self::Pnpm),
             "nexora.provider-cargo" => Some(Self::Cargo),
+            "nexora.provider-vcpkg" => Some(Self::Vcpkg),
             _ => None,
         }
     }
@@ -82,6 +86,7 @@ impl PackageProviderId {
             Self::Npm => "npm",
             Self::Pnpm => "pnpm",
             Self::Cargo => "cargo",
+            Self::Vcpkg => "vcpkg",
         }
     }
 
@@ -89,6 +94,7 @@ impl PackageProviderId {
         match source {
             nexora_core::PACKAGE_PROVIDER_PNPM => Self::Pnpm,
             nexora_core::PACKAGE_PROVIDER_CARGO => Self::Cargo,
+            nexora_core::PACKAGE_PROVIDER_VCPKG => Self::Vcpkg,
             _ => Self::Npm,
         }
     }
@@ -98,6 +104,7 @@ impl PackageProviderId {
             Self::Npm => format!("npm install -g {spec}"),
             Self::Pnpm => format!("pnpm add -g {spec}"),
             Self::Cargo => format!("cargo install {spec}"),
+            Self::Vcpkg => format!("vcpkg install {spec}"),
         }
     }
 
@@ -112,6 +119,7 @@ impl PackageProviderId {
                     format!("cargo install --force --version {target} {name}")
                 }
             }
+            Self::Vcpkg => "vcpkg upgrade --no-dry-run".to_owned(),
         }
     }
 
@@ -120,6 +128,7 @@ impl PackageProviderId {
             Self::Npm => format!("npm uninstall -g {name}"),
             Self::Pnpm => format!("pnpm remove -g {name}"),
             Self::Cargo => format!("cargo uninstall {name}"),
+            Self::Vcpkg => format!("vcpkg remove {name}"),
         }
     }
 }
@@ -1005,6 +1014,7 @@ pub(super) struct PackagesSchemaState {
     pub(super) npm: ProviderPackagesData,
     pub(super) pnpm: ProviderPackagesData,
     pub(super) cargo: ProviderPackagesData,
+    pub(super) vcpkg: ProviderPackagesData,
     pub(super) io_error: Option<String>,
     pub(super) host_disconnected: bool,
     _table_sub: Subscription,
@@ -1094,6 +1104,7 @@ impl PackagesSchemaState {
             npm: ProviderPackagesData::new(data_rows, warnings),
             pnpm: ProviderPackagesData::empty_live(),
             cargo: ProviderPackagesData::empty_live(),
+            vcpkg: ProviderPackagesData::empty_live(),
             io_error: None,
             host_disconnected: false,
             _table_sub: table_sub,
@@ -1107,6 +1118,7 @@ impl PackagesSchemaState {
             PackageProviderId::Npm => &self.npm,
             PackageProviderId::Pnpm => &self.pnpm,
             PackageProviderId::Cargo => &self.cargo,
+            PackageProviderId::Vcpkg => &self.vcpkg,
         }
     }
 
@@ -1115,6 +1127,7 @@ impl PackagesSchemaState {
             PackageProviderId::Npm => &mut self.npm,
             PackageProviderId::Pnpm => &mut self.pnpm,
             PackageProviderId::Cargo => &mut self.cargo,
+            PackageProviderId::Vcpkg => &mut self.vcpkg,
         }
     }
 
@@ -1145,7 +1158,12 @@ impl PackagesSchemaState {
 
     pub(super) fn mark_host_disconnected(&mut self) {
         self.host_disconnected = true;
-        for slot in [&mut self.npm, &mut self.pnpm, &mut self.cargo] {
+        for slot in [
+            &mut self.npm,
+            &mut self.pnpm,
+            &mut self.cargo,
+            &mut self.vcpkg,
+        ] {
             slot.querying = false;
             slot.checking_outdated = false;
             slot.mutating = false;
