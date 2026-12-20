@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod single_instance;
+
 use nexora_core::{
     CommandContribution, DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, PackageQueryError,
     PackageQueryExecutor, PackageSnapshot, PluginKind, PluginManifest, PluginRegistry, RuntimeKind,
@@ -227,6 +229,13 @@ fn map_host_error(err: HostError) -> PackageQueryError {
 }
 
 fn main() -> io::Result<()> {
+    let instance_guard = match single_instance::acquire_default()? {
+        single_instance::AcquireOutcome::Acquired(guard) => guard,
+        single_instance::AcquireOutcome::AlreadyRunning => {
+            single_instance::activate_existing_window(single_instance::MAIN_WINDOW_TITLE);
+            return Ok(());
+        }
+    };
     let storage = nexora_storage::Portable::beside_executable()?;
     let root = storage.root().to_path_buf();
     nexora_core::cleanup_stale_updates(&root);
@@ -244,11 +253,13 @@ fn main() -> io::Result<()> {
         packages_host,
         packages_events,
     );
-    // 退出顺序：先停插件宿主并回收子进程，再排空配置/快照事务并关闭 state.db，最后处理更新脚本。
+    // 退出顺序：先停插件宿主并回收子进程，再排空配置/快照事务并关闭 state.db，
+    // 释放单实例互斥体后再按需拉起更新接力脚本重启新版本。
     let _ = packages_worker.shutdown(Duration::from_secs(3));
     worker
         .shutdown()
         .map_err(|_| io::Error::other("IO worker stopped"))?;
+    drop(instance_guard);
     let _ = update_worker.shutdown_and_apply()?;
     Ok(())
 }
