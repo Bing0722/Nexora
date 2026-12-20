@@ -1,0 +1,10 @@
+{"jsonrpc":"2.0","id":"h-1","method":"plugin.initialize","params":{"protocol":"1.0","ui_schema":"1.0","session":"s7"}}
+{"jsonrpc":"2.0","id":"h-1","result":{"plugin_id":"nexora.package-manager","protocol":"1.0","ui_schema":"1.0"}}
+{"jsonrpc":"2.0","id":"h-2","method":"plugin.activate","params":{"reason":"onView:packages"}}
+{"jsonrpc":"2.0","id":"h-2","result":{}}
+{"jsonrpc":"2.0","id":"h-3","method":"view.render","params":{"view":"packages"}}
+{"jsonrpc":"2.0","id":"h-3","result":{"type":"page","title":"软件包管理","children":[{"type":"table","data_source":"packages.list","columns":[{"key":"name","title":"软件名称"}]}]}}
+{"jsonrpc":"2.0","id":"h-4","method":"service.invoke","params":{"service":"packages.list","requires":"^1.0","input":{"provider":"npm","scope":"global"}}}
+{"jsonrpc":"2.0","id":"p-1","method":"service.invoke","params":{"service":"runtime.node.list","requires":"^1.0","input":{}}}
+{"jsonrpc":"2.0","id":"p-1","error":{"code":-32001,"message":"Service unavailable","data":{"service":"runtime.node.list"}}}
+{"jsonrpc":"2.0","id":"h-4","result":{"rows":[{"id":"npm:global:sample","name":"sample","runtime":null}],"warnings":["runtime_unavailable"],"next_cursor":null}}
