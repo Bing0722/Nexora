@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["apps/desktop", "crates/nexora-ui", "crates/nexora-core"]
+members = ["apps/desktop", "crates/nexora-ui", "crates/nexora-core", "crates/nexora-storage"]
 default-members = ["apps/desktop"]
 
 [workspace.package]
-version = "0.1.19"
+version = "0.1.20"
 edition = "2024"
 publish = false
 
@@ -12,3 +12,5 @@ publish = false
 gpui-kit = "1.0.0"
 nexora-ui = { path = "crates/nexora-ui" }
 async-channel = "2.5"
+nexora-core = { path = "crates/nexora-core" }
+toml = "1.2.3"

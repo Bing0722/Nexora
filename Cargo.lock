@@ -4149,21 +4149,29 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexora"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "nexora-ui",
 ]
 
 [[package]]
 name = "nexora-core"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "async-channel",
 ]
 
 [[package]]
+name = "nexora-storage"
+version = "0.1.20"
+dependencies = [
+ "nexora-core",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "nexora-ui"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "gpui-kit",
 ]
