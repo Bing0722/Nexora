@@ -1,0 +1,2 @@
+#!/bin/sh
+exec pwsh.exe -NoProfile -File scripts/guard.ps1 pre-commit "$@"
