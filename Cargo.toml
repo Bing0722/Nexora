@@ -1,9 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["apps/desktop"]
+members = ["apps/desktop", "crates/nexora-ui"]
 default-members = ["apps/desktop"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[workspace.dependencies]
+gpui-kit = "0.13"
+nexora-ui = { path = "crates/nexora-ui" }
