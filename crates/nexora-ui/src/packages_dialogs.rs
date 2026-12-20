@@ -800,9 +800,16 @@ impl Workstation {
             .outdated_map
             .get(&(installation_id.clone(), name.clone()))
             .cloned();
+        let outdated_checked = self.packages.outdated_checked_once;
         let mutating = self.packages.mutating;
         let can_mutate = npm_bin.is_some() && !mutating;
         let can_open_dir = !install_path.is_empty();
+        let version_badge = if version.starts_with('v') || version == copy::unknown_value(en) {
+            version.clone()
+        } else {
+            format!("v{version}")
+        };
+        let has_upgrade = latest_ver.is_some();
 
         let view = cx.weak_entity();
         window.open_sheet(cx, move |sheet, _w, cx| {
@@ -845,7 +852,7 @@ impl Workstation {
                                 .gap_2()
                                 .flex_wrap()
                                 .child(
-                                    kit::StatusPill::new("sheet-pkg-ver", version.clone())
+                                    kit::StatusPill::new("sheet-pkg-ver", version_badge.clone())
                                         .tone(kit::Tone::Info),
                                 )
                                 .when_some(license.clone(), |row_el, lic| {
@@ -861,6 +868,15 @@ impl Workstation {
                                             format!("↑ {latest}"),
                                         )
                                         .tone(kit::Tone::Warning),
+                                    )
+                                })
+                                .when(latest_ver.is_none() && outdated_checked, |row_el| {
+                                    row_el.child(
+                                        kit::StatusPill::new(
+                                            "sheet-pkg-current",
+                                            copy::pkg_latest_current(en),
+                                        )
+                                        .tone(kit::Tone::Success),
                                     )
                                 }),
                         ),
@@ -903,56 +919,84 @@ impl Workstation {
                         cx,
                     ))
                 })
-                .child(detail_section(
-                    copy::pkg_detail_runtime(en),
-                    div()
-                        .font_family(t.mono_font_family.clone())
-                        .text_xs()
-                        .text_color(t.foreground)
-                        .child(runtime.clone())
-                        .into_any_element(),
-                    cx,
-                ))
-                .when_some(npm_bin.clone(), |col, bin| {
-                    col.child(detail_section(
-                        copy::pkg_npm_path_label(en),
-                        div()
-                            .font_family(t.mono_font_family.clone())
-                            .text_xs()
-                            .text_color(t.foreground)
-                            .child(bin)
-                            .into_any_element(),
-                        cx,
-                    ))
-                })
-                .child(detail_section(
-                    copy::pkg_detail_install_path(en),
-                    div()
-                        .font_family(t.mono_font_family.clone())
-                        .text_xs()
-                        .text_color(t.foreground)
-                        .child(if install_path.is_empty() {
-                            copy::unknown_value(en).to_owned()
-                        } else {
-                            install_path.clone()
+                .child(
+                    v_flex()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(t.border)
+                        .gap_3()
+                        .child(detail_section(
+                            copy::pkg_detail_runtime(en),
+                            div()
+                                .font_family(t.mono_font_family.clone())
+                                .text_xs()
+                                .text_color(t.foreground)
+                                .child(runtime.clone())
+                                .into_any_element(),
+                            cx,
+                        ))
+                        .when_some(npm_bin.clone(), |col, bin| {
+                            col.child(detail_section(
+                                copy::pkg_npm_path_label(en),
+                                detail_path_box(bin, cx),
+                                cx,
+                            ))
                         })
-                        .into_any_element(),
-                    cx,
-                ))
-                .when_some(homepage.clone(), |col, url| {
-                    col.child(detail_section(
-                        copy::pkg_detail_homepage(en),
-                        Link::new("sheet-pkg-homepage")
-                            .href(url.clone())
-                            .child(url)
-                            .into_any_element(),
-                        cx,
-                    ))
-                });
+                        .child(detail_section(
+                            copy::pkg_detail_install_path(en),
+                            detail_path_box(
+                                if install_path.is_empty() {
+                                    copy::unknown_value(en).to_owned()
+                                } else {
+                                    install_path.clone()
+                                },
+                                cx,
+                            ),
+                            cx,
+                        ))
+                        .when_some(homepage.clone(), |col, url| {
+                            col.child(detail_section(
+                                copy::pkg_detail_homepage(en),
+                                Link::new("sheet-pkg-homepage")
+                                    .href(url.clone())
+                                    .child(url)
+                                    .into_any_element(),
+                                cx,
+                            ))
+                        }),
+                );
 
             let upgrade_label = match latest_ver.as_deref() {
                 Some(ver) => copy::pkg_upgrade_to_btn(ver, en),
                 None => copy::pkg_upgrade_btn(en).to_owned(),
+            };
+            let upgrade_btn = {
+                let btn = Button::new("sheet-upgrade")
+                    .small()
+                    .icon(Icon::new(Glyph::ArrowUp).small())
+                    .label(upgrade_label)
+                    .disabled(!can_mutate)
+                    .on_click(move |_, w, cx| {
+                        if let Some(ref bin) = npm_for_up {
+                            w.close_sheet(cx);
+                            let _ = view_up.update(cx, |this, cx| {
+                                this.open_upgrade_package_dialog(
+                                    name_for_up.clone(),
+                                    ver_for_up.clone(),
+                                    latest_for_up.clone(),
+                                    inst_for_up.clone(),
+                                    bin.clone(),
+                                    w,
+                                    cx,
+                                );
+                            });
+                        }
+                    });
+                if has_upgrade {
+                    btn.primary()
+                } else {
+                    btn.outline()
+                }
             };
             let footer = h_flex()
                 .w_full()
@@ -973,55 +1017,29 @@ impl Workstation {
                         }),
                 )
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("sheet-upgrade")
-                                .outline()
-                                .small()
-                                .icon(Icon::new(Glyph::ArrowUp).small())
-                                .label(upgrade_label)
-                                .disabled(!can_mutate)
-                                .on_click(move |_, w, cx| {
-                                    if let Some(ref bin) = npm_for_up {
-                                        w.close_sheet(cx);
-                                        let _ = view_up.update(cx, |this, cx| {
-                                            this.open_upgrade_package_dialog(
-                                                name_for_up.clone(),
-                                                ver_for_up.clone(),
-                                                latest_for_up.clone(),
-                                                inst_for_up.clone(),
-                                                bin.clone(),
-                                                w,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(
-                            Button::new("sheet-uninstall")
-                                .danger()
-                                .small()
-                                .icon(Icon::new(Glyph::Trash).small())
-                                .label(copy::pkg_uninstall_btn(en))
-                                .disabled(!can_mutate)
-                                .on_click(move |_, w, cx| {
-                                    if let Some(ref bin) = npm_for_un {
-                                        w.close_sheet(cx);
-                                        let _ = view_un.update(cx, |this, cx| {
-                                            this.open_uninstall_package_dialog(
-                                                name_for_un.clone(),
-                                                ver_for_un.clone(),
-                                                inst_for_un.clone(),
-                                                bin.clone(),
-                                                w,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }),
-                        ),
+                    h_flex().gap_2().child(upgrade_btn).child(
+                        Button::new("sheet-uninstall")
+                            .danger()
+                            .small()
+                            .icon(Icon::new(Glyph::Trash).small())
+                            .label(copy::pkg_uninstall_btn(en))
+                            .disabled(!can_mutate)
+                            .on_click(move |_, w, cx| {
+                                if let Some(ref bin) = npm_for_un {
+                                    w.close_sheet(cx);
+                                    let _ = view_un.update(cx, |this, cx| {
+                                        this.open_uninstall_package_dialog(
+                                            name_for_un.clone(),
+                                            ver_for_un.clone(),
+                                            inst_for_un.clone(),
+                                            bin.clone(),
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    ),
                 );
 
             sheet
@@ -1047,4 +1065,20 @@ fn detail_section(label: &'static str, content: AnyElement, cx: &App) -> Div {
                 .child(label),
         )
         .child(content)
+}
+
+fn detail_path_box(value: String, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    div()
+        .px_3()
+        .py_2()
+        .rounded(t.radius)
+        .bg(t.secondary.opacity(0.55))
+        .border_1()
+        .border_color(t.border)
+        .font_family(t.mono_font_family.clone())
+        .text_xs()
+        .text_color(t.foreground)
+        .child(value)
+        .into_any_element()
 }

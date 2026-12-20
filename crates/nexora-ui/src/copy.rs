@@ -116,14 +116,6 @@ pub const fn unknown_value(english: bool) -> &'static str {
     tr(english, "未知", "Unknown")
 }
 
-pub const fn schema_source_builtin(english: bool) -> &'static str {
-    tr(english, "内置示例 Schema", "Built-in sample schema")
-}
-
-pub const fn schema_source_file(english: bool) -> &'static str {
-    tr(english, "views/packages.json", "views/packages.json")
-}
-
 pub const fn schema_invalid_title(english: bool) -> &'static str {
     tr(
         english,
@@ -162,14 +154,6 @@ pub const fn schema_partial_warning(english: bool) -> &'static str {
         "部分来源暂不可用，缺失字段显示未知。",
         "Some sources are unavailable; missing fields show Unknown.",
     )
-}
-
-pub fn schema_columns_count(count: usize, english: bool) -> String {
-    if english {
-        format!("{count} columns")
-    } else {
-        format!("{count} 列")
-    }
 }
 
 pub const fn schema_reloaded_ok(english: bool) -> &'static str {
@@ -232,16 +216,64 @@ pub const fn orphan_prefix_warning(english: bool) -> &'static str {
     )
 }
 
-pub const fn packages_query_note(english: bool) -> &'static str {
+pub const fn pkg_install_btn(english: bool) -> &'static str {
+    tr(english, "安装软件包…", "Install package…")
+}
+
+pub const fn pkg_install_short_btn(english: bool) -> &'static str {
+    tr(english, "安装…", "Install…")
+}
+
+pub const fn pkg_row_actions_label(english: bool) -> &'static str {
+    tr(english, "更多操作", "More actions")
+}
+
+pub const fn pkg_paths_popover_btn(english: bool) -> &'static str {
+    tr(english, "路径详情", "Paths")
+}
+
+pub const fn pkg_paths_popover_title(english: bool) -> &'static str {
     tr(
         english,
-        "自动探测本机多套 Node.js 与 npm 全局前缀路径，支持搜索、检查可升级版本及受确认的安装、升级与卸载。",
-        "Detects Node.js and global npm prefixes, with search, upgrade checks, and confirmed install, upgrade, and uninstall.",
+        "检测到的 npm 环境路径",
+        "Detected npm environment paths",
     )
 }
 
-pub const fn pkg_install_btn(english: bool) -> &'static str {
-    tr(english, "安装软件包…", "Install package…")
+pub const fn pkg_open_dir_btn(english: bool) -> &'static str {
+    tr(english, "打开目录", "Open folder")
+}
+
+pub const fn pkg_empty_filtered(english: bool) -> &'static str {
+    tr(
+        english,
+        "没有符合当前筛选条件的软件包",
+        "No packages match the current filters",
+    )
+}
+
+pub const fn pkg_empty_none(english: bool) -> &'static str {
+    tr(
+        english,
+        "当前环境尚未发现全局软件包",
+        "No global packages found in this environment",
+    )
+}
+
+pub const fn pkg_clear_filters(english: bool) -> &'static str {
+    tr(english, "清除筛选", "Clear filters")
+}
+
+pub const fn pkg_scanning_empty(english: bool) -> &'static str {
+    tr(english, "正在扫描本地软件包…", "Scanning local packages…")
+}
+
+pub const fn pkg_hint_interactions(english: bool) -> &'static str {
+    tr(
+        english,
+        "双击行或右键查看详情与操作",
+        "Double-click or right-click a row for details",
+    )
 }
 
 pub const fn pkg_check_updates_btn(english: bool) -> &'static str {

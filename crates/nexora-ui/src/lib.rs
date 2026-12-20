@@ -301,7 +301,7 @@ impl Workstation {
             return;
         }
         if self.prefs.english != prefs.english {
-            self.packages.sync_locale(prefs.english, cx);
+            self.packages.sync_locale(prefs.english, window, cx);
         }
         self.prefs = prefs;
         theme::sync(&self.prefs, window, cx);
@@ -342,7 +342,7 @@ impl Workstation {
                             // 仅在加载到的偏好与当前默认不同时同步主题，避免启动时多一次整窗闪刷。
                             if *p != self.prefs {
                                 if p.english != self.prefs.english {
-                                    self.packages.sync_locale(p.english, cx);
+                                    self.packages.sync_locale(p.english, window, cx);
                                 }
                                 self.prefs = *p;
                                 theme::sync(&self.prefs, window, cx);

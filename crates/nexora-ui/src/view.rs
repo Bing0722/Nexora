@@ -1227,7 +1227,7 @@ impl Render for Workstation {
 
         let content = match self.page {
             Page::Overview => self.overview_page(narrow, cx),
-            Page::Packages => self.packages_page(cx),
+            Page::Packages => self.packages_page(narrow, cx),
             Page::Tasks => self.tasks_page(cx),
             Page::Logs => self.logs_page(cx),
             Page::Settings => self.overview_page(narrow, cx),
@@ -1245,8 +1245,8 @@ impl Render for Workstation {
             .id(SharedString::from(format!("stage-{}", self.page.id())))
             .flex_1()
             .min_h_0()
-            .p_6()
-            .gap_4()
+            .when(is_table_page, |d| d.px_5().py_4().gap_3())
+            .when(!is_table_page, |d| d.p_6().gap_4())
             .when(self.rejected, |col| {
                 col.child(kit::StatusBanner::new(
                     kit::Tone::Warning,
