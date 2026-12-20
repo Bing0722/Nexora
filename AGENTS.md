@@ -4,7 +4,7 @@
 
 ## 1. 项目与入口
 
-Nexora 是 Windows 优先的模块化个人工作站。先读[愿景](docs/01-项目愿景.md)和[路线](docs/12-开发路线.md)。以根 Cargo.toml 的 workspace.members 核对实际构建范围。初始实现只有 apps/desktop 和 crates/nexora-ui。禁止把预留目录或设计草案描述为已交付能力。
+Nexora 是 Windows 优先的模块化个人工作站。先读[愿景](docs/01-项目愿景.md)和[路线](docs/12-开发路线.md)。以根 Cargo.toml 的 workspace.members 核对实际构建范围。桌面入口、核心和 UI 分离。轻量版的可写数据只允许在可执行文件所在目录内，目录不可写时显式降级。禁止把预留目录或设计草案描述为已交付能力。
 
 ## 2. 技术栈与依赖
 
