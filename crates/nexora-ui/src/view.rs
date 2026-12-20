@@ -99,6 +99,7 @@ fn page_icon(page: Page) -> Glyph {
     match page {
         Page::Overview => Glyph::LayoutDashboard,
         Page::Packages => Glyph::Package,
+        Page::Plugins => Glyph::Blocks,
         Page::Tasks => Glyph::ListChecks,
         Page::Logs => Glyph::ScrollText,
         Page::Settings => Glyph::Settings,
@@ -109,8 +110,9 @@ fn page_index(page: Page) -> usize {
     match page {
         Page::Overview => 0,
         Page::Packages => 1,
-        Page::Tasks => 2,
-        Page::Logs => 3,
+        Page::Plugins => 2,
+        Page::Tasks => 3,
+        Page::Logs => 4,
         Page::Settings => 0,
     }
 }
@@ -123,7 +125,7 @@ impl Workstation {
         let label = if show_busy {
             copy::checking(en)
         } else {
-            copy::job_label(Job::Check, en)
+            copy::job_label(&Job::Check, en)
         };
         let mut btn = Button::new(id)
             .outline()
@@ -143,7 +145,7 @@ impl Workstation {
     fn quick_appearance_popover(&self, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
         let en = self.prefs.english;
-        let prefs = self.prefs;
+        let prefs = self.prefs.clone();
         let theme_ix = ThemePreset::ALL
             .iter()
             .position(|&p| p == prefs.theme)
@@ -211,14 +213,11 @@ impl Workstation {
                                                 .label(copy::theme_name(preset, en))
                                                 .on_click(move |_, w, cx| {
                                                     let _ = v.update(cx, |this, cx| {
-                                                        this.change(
-                                                            Preferences {
-                                                                theme: preset,
-                                                                ..this.prefs
-                                                            },
-                                                            w,
-                                                            cx,
-                                                        );
+                                                        let next = Preferences {
+                                                            theme: preset,
+                                                            ..this.prefs.clone()
+                                                        };
+                                                        this.change(next, w, cx);
                                                     });
                                                 })
                                             },
@@ -248,14 +247,11 @@ impl Workstation {
                                         .on_click(move |ix: &usize, w, cx| {
                                             if let Some(&backdrop) = BackdropStyle::ALL.get(*ix) {
                                                 let _ = view_backdrop.update(cx, |this, cx| {
-                                                    this.change(
-                                                        Preferences {
-                                                            backdrop,
-                                                            ..this.prefs
-                                                        },
-                                                        w,
-                                                        cx,
-                                                    );
+                                                    let next = Preferences {
+                                                        backdrop,
+                                                        ..this.prefs.clone()
+                                                    };
+                                                    this.change(next, w, cx);
                                                 });
                                             }
                                         }),
@@ -649,7 +645,7 @@ impl Workstation {
                                 .label(if self.checking_visible {
                                     copy::checking(en)
                                 } else {
-                                    copy::job_label(Job::Check, en)
+                                    copy::job_label(&Job::Check, en)
                                 })
                                 .disabled(!self.ready || self.checking.is_some())
                                 .on_click(cx.listener(|this, _, w, cx| {
@@ -735,7 +731,7 @@ impl Workstation {
                     ),
             )
             .when(self.checking_visible, |card| {
-                card.when_some(self.active, |card, (_, job)| {
+                card.when_some(self.active.clone(), |card, (_, job)| {
                     card.child(
                         h_flex()
                             .h_11()
@@ -744,7 +740,7 @@ impl Workstation {
                             .border_t_1()
                             .border_color(t.border.opacity(0.6))
                             .child(Icon::new(Glyph::Activity).small().text_color(t.info))
-                            .child(div().flex_1().child(copy::job_label(job, en)))
+                            .child(div().flex_1().child(copy::job_label(&job, en)))
                             .child(kit::ShimmerHint::new(copy::running(en))),
                     )
                 })
@@ -787,7 +783,7 @@ impl Workstation {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(copy::job_label(e.job, en)),
+                            .child(copy::job_label(&e.job, en)),
                     )
                     .child(
                         kit::StatusPill::new(("ov-status", e.id), label)
@@ -966,7 +962,7 @@ impl Workstation {
                     .child(div().w(rems(5.5)).text_right().child("UTC")),
             )
             .when(self.checking_visible, |card| {
-                card.when_some(self.active, |card, (id, job)| {
+                card.when_some(self.active.clone(), |card, (id, job)| {
                     card.child(
                         h_flex()
                             .h_12()
@@ -982,7 +978,7 @@ impl Workstation {
                                     .text_color(t.muted_foreground)
                                     .child(format!("#{id}")),
                             )
-                            .child(div().flex_1().child(copy::job_label(job, en)))
+                            .child(div().flex_1().child(copy::job_label(&job, en)))
                             .child(
                                 div()
                                     .w(rems(6.5))
@@ -1051,7 +1047,7 @@ impl Workstation {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(copy::job_label(e.job, en)),
+                            .child(copy::job_label(&e.job, en)),
                     )
                     .child(
                         h_flex().w(rems(6.5)).child(
@@ -1186,7 +1182,7 @@ impl Workstation {
                             .font_family(mono.clone())
                             .text_xs()
                             .truncate()
-                            .child(copy::job_code(e.job)),
+                            .child(copy::job_code(&e.job)),
                     )
                     .child(
                         h_flex().w(rems(6.5)).child(
@@ -1228,6 +1224,7 @@ impl Render for Workstation {
         let content = match self.page {
             Page::Overview => self.overview_page(narrow, cx),
             Page::Packages => self.packages_page(narrow, cx),
+            Page::Plugins => self.plugins_page(cx),
             Page::Tasks => self.tasks_page(cx),
             Page::Logs => self.logs_page(cx),
             Page::Settings => self.overview_page(narrow, cx),
@@ -1297,6 +1294,9 @@ impl Render for Workstation {
             }))
             .on_action(cx.listener(|this, _: &super::OpenPackages, w, cx| {
                 this.send(Command::Open(Page::Packages), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &super::OpenPlugins, w, cx| {
+                this.send(Command::Open(Page::Plugins), w, cx);
             }))
             .on_action(cx.listener(|this, _: &super::OpenTasks, w, cx| {
                 this.send(Command::Open(Page::Tasks), w, cx);

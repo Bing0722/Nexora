@@ -15,7 +15,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 /// 插件稳定标识。
@@ -86,12 +86,27 @@ impl PnpmCommandRunner for NoopPnpmRunner {
     }
 }
 
+/// pnpm 提供者运行时可热更新配置（代理与用户自定义目录）。
+#[derive(Clone, Debug, Default)]
+pub struct PnpmRuntimeConfig {
+    /// 可选 HTTP/HTTPS/SOCKS5 代理地址（仅注入子进程环境变量）。
+    pub proxy: Option<String>,
+    /// 用户显式指定的额外 pnpm 目录列表。
+    pub custom_dirs: Vec<String>,
+}
+
 /// 直接调用系统 `pnpm` 的执行器（不经 shell 拼接、Windows 隐藏控制台窗口）。
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemPnpmRunner;
+#[derive(Clone, Debug, Default)]
+pub struct SystemPnpmRunner {
+    config: Arc<RwLock<PnpmRuntimeConfig>>,
+}
 
 impl SystemPnpmRunner {
-    fn build_command(pnpm_bin: &Path, args: &[String]) -> Command {
+    fn with_config(config: Arc<RwLock<PnpmRuntimeConfig>>) -> Self {
+        Self { config }
+    }
+
+    fn build_command(pnpm_bin: &Path, args: &[String], proxy: Option<&str>) -> Command {
         let mut cmd = if cfg!(windows)
             && pnpm_bin
                 .extension()
@@ -110,6 +125,19 @@ impl SystemPnpmRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        if let Some(proxy_url) = proxy {
+            for key in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "npm_config_proxy",
+                "npm_config_https_proxy",
+            ] {
+                cmd.env(key, proxy_url);
+            }
+        }
+
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -120,11 +148,13 @@ impl SystemPnpmRunner {
     }
 
     fn execute(
+        &self,
         pnpm_bin: &Path,
         args: &[String],
         timeout: Duration,
     ) -> Result<(Option<i32>, String, String), String> {
-        let mut cmd = Self::build_command(pnpm_bin, args);
+        let proxy = self.config.read().ok().and_then(|cfg| cfg.proxy.clone());
+        let mut cmd = Self::build_command(pnpm_bin, args, proxy.as_deref());
         let mut child = cmd.spawn().map_err(|err| format!("无法启动 pnpm：{err}"))?;
 
         let stdout_handle = child.stdout.take().map(|pipe| {
@@ -177,7 +207,7 @@ impl SystemPnpmRunner {
 impl PnpmCommandRunner for SystemPnpmRunner {
     fn version(&self, pnpm_bin: &Path) -> Option<String> {
         let args = vec!["--version".to_owned()];
-        let (code, stdout, _) = Self::execute(pnpm_bin, &args, PROBE_TIMEOUT).ok()?;
+        let (code, stdout, _) = self.execute(pnpm_bin, &args, PROBE_TIMEOUT).ok()?;
         if code != Some(0) {
             return None;
         }
@@ -186,7 +216,7 @@ impl PnpmCommandRunner for SystemPnpmRunner {
 
     fn global_root(&self, pnpm_bin: &Path) -> Option<PathBuf> {
         let args = vec!["root".to_owned(), "-g".to_owned()];
-        let (code, stdout, _) = Self::execute(pnpm_bin, &args, PROBE_TIMEOUT).ok()?;
+        let (code, stdout, _) = self.execute(pnpm_bin, &args, PROBE_TIMEOUT).ok()?;
         if code != Some(0) {
             return None;
         }
@@ -201,7 +231,7 @@ impl PnpmCommandRunner for SystemPnpmRunner {
             "--format".to_owned(),
             "json".to_owned(),
         ];
-        let (code, stdout, stderr) = Self::execute(pnpm_bin, &args, timeout)?;
+        let (code, stdout, stderr) = self.execute(pnpm_bin, &args, timeout)?;
         // pnpm outdated 在存在可升级包时按约定返回退出码 1。
         if !matches!(code, Some(0) | Some(1)) {
             return Err(summarize_command_error(&stderr, &stdout, code));
@@ -220,7 +250,7 @@ impl PnpmCommandRunner for SystemPnpmRunner {
         args: &[String],
         timeout: Duration,
     ) -> Result<String, String> {
-        let (code, stdout, stderr) = Self::execute(pnpm_bin, args, timeout)?;
+        let (code, stdout, stderr) = self.execute(pnpm_bin, args, timeout)?;
         if code == Some(0) {
             let line = stdout
                 .lines()
@@ -272,6 +302,7 @@ fn summarize_command_error(stderr: &str, stdout: &str, code: Option<i32>) -> Str
 pub struct PnpmProviderPlugin {
     runner: Arc<dyn PnpmCommandRunner>,
     scan_common_roots: bool,
+    config: Arc<RwLock<PnpmRuntimeConfig>>,
 }
 
 impl Default for PnpmProviderPlugin {
@@ -279,6 +310,7 @@ impl Default for PnpmProviderPlugin {
         Self {
             runner: Arc::new(NoopPnpmRunner),
             scan_common_roots: false,
+            config: Arc::new(RwLock::new(PnpmRuntimeConfig::default())),
         }
     }
 }
@@ -286,9 +318,11 @@ impl Default for PnpmProviderPlugin {
 impl PnpmProviderPlugin {
     /// 创建启用真实 [`SystemPnpmRunner`] 并扫描常见目录的 pnpm Provider。
     pub fn system() -> Self {
+        let config = Arc::new(RwLock::new(PnpmRuntimeConfig::default()));
         Self {
-            runner: Arc::new(SystemPnpmRunner),
+            runner: Arc::new(SystemPnpmRunner::with_config(Arc::clone(&config))),
             scan_common_roots: true,
+            config,
         }
     }
 
@@ -297,6 +331,15 @@ impl PnpmProviderPlugin {
         Self {
             runner,
             scan_common_roots: false,
+            config: Arc::new(RwLock::new(PnpmRuntimeConfig::default())),
+        }
+    }
+
+    /// 热更新代理地址与用户指定的额外目录列表。
+    pub fn update_runtime_config(&self, proxy: Option<String>, custom_dirs: Vec<String>) {
+        if let Ok(mut cfg) = self.config.write() {
+            cfg.proxy = proxy;
+            cfg.custom_dirs = custom_dirs;
         }
     }
 }
@@ -504,7 +547,33 @@ impl PnpmProviderPlugin {
             }
         }
 
-        if !env_service_available && candidates.is_empty() {
+        let custom_dirs = self
+            .config
+            .read()
+            .map(|c| c.custom_dirs.clone())
+            .unwrap_or_default();
+        let mut custom_direct_roots: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+        for raw_dir in custom_dirs {
+            let dir = PathBuf::from(raw_dir.trim());
+            if !dir.is_dir() {
+                continue;
+            }
+            let dir_key = normalize_path_key(&dir);
+            if let Some(pnpm_bin) = find_pnpm_executable(&dir) {
+                if seen_dirs.insert(dir_key) {
+                    candidates.push(PnpmCandidate {
+                        pnpm_bin,
+                        path_index: None,
+                        active: false,
+                        source: "custom".to_owned(),
+                    });
+                }
+            } else if let Some(nm_path) = resolve_custom_pnpm_modules_dir(&dir) {
+                custom_direct_roots.push((nm_path, None));
+            }
+        }
+
+        if !env_service_available && candidates.is_empty() && custom_direct_roots.is_empty() {
             return Err(RpcError::service_unavailable(SERVICE_PROVIDER_PNPM_LIST));
         }
 
@@ -556,6 +625,36 @@ impl PnpmProviderPlugin {
             );
         }
 
+        for (idx, (global_nm, pnpm_bin)) in custom_direct_roots.into_iter().enumerate() {
+            let root_key = normalize_path_key(&global_nm);
+            if by_root.contains_key(&root_key) {
+                continue;
+            }
+            let prefix = global_nm
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| global_nm.clone());
+            let id = make_unique_installation_id(Some("custom"), idx, &mut used_ids);
+            by_root.insert(
+                root_key,
+                DiscoveredInstallation {
+                    id,
+                    label: "pnpm (自定义)".to_owned(),
+                    pnpm_version: None,
+                    node_version: active_node_ver.clone(),
+                    node_bin: active_node_bin.clone(),
+                    pnpm_bin: pnpm_bin
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    prefix,
+                    global_node_modules: global_nm,
+                    path_index: None,
+                    active: false,
+                    source: "custom".to_owned(),
+                },
+            );
+        }
+
         let mut list: Vec<DiscoveredInstallation> = by_root.into_values().collect();
         list.sort_by(|a, b| {
             a.path_index
@@ -595,13 +694,18 @@ impl PnpmProviderPlugin {
             };
             let runtime_id = Value::String(inst.id.clone());
 
+            let pnpm_bin_json = if !inst.pnpm_bin.is_empty() {
+                Value::String(inst.pnpm_bin.clone())
+            } else {
+                Value::Null
+            };
             installations.push(json!({
                 "id": inst.id,
                 "provider": "pnpm",
                 "label": inst.label,
                 "node_version": inst.node_version,
                 "node_bin": inst.node_bin,
-                "npm_bin": inst.pnpm_bin,
+                "npm_bin": pnpm_bin_json.clone(),
                 "prefix": inst.prefix.to_string_lossy().into_owned(),
                 "global_node_modules": inst.global_node_modules.to_string_lossy().into_owned(),
                 "path_index": inst.path_index,
@@ -625,7 +729,7 @@ impl PnpmProviderPlugin {
                     "runtime": runtime_label.clone(),
                     "runtime_id": runtime_id.clone(),
                     "installation_id": inst.id.clone(),
-                    "npm_bin": inst.pnpm_bin.clone(),
+                    "npm_bin": pnpm_bin_json.clone(),
                     "install_path": pkg.install_path,
                     "description": pkg.description,
                     "license": pkg.license,
@@ -971,6 +1075,25 @@ fn discover_common_pnpm_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn resolve_custom_pnpm_modules_dir(dir: &Path) -> Option<PathBuf> {
+    let v5 = dir.join("global").join("5").join("node_modules");
+    if v5.is_dir() {
+        return Some(v5);
+    }
+    let direct_nm = dir.join("node_modules");
+    if direct_nm.is_dir() {
+        return Some(direct_nm);
+    }
+    let is_nm = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("node_modules"));
+    if is_nm && dir.is_dir() {
+        return Some(dir.to_path_buf());
+    }
+    None
+}
+
 fn find_pnpm_executable(dir: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     let names = ["pnpm.exe", "pnpm.cmd", "pnpm.CMD", "pnpm"];
@@ -1279,6 +1402,29 @@ mod tests {
         assert_eq!(meta.version.as_deref(), Some("0.24.0"));
         assert_eq!(meta.homepage, None, "禁止接受非 http(s) 主页链接");
         assert_eq!(meta.bins, vec!["ni", "nr"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_dir_resolves_pnpm_modules_and_updates_runtime_config() {
+        let dir = std::env::temp_dir().join(format!("nexora-pnpm-custom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let v5_nm = dir.join("global").join("5").join("node_modules");
+        fs::create_dir_all(&v5_nm).unwrap();
+
+        assert_eq!(resolve_custom_pnpm_modules_dir(&dir), Some(v5_nm.clone()));
+        assert_eq!(resolve_custom_pnpm_modules_dir(&v5_nm), Some(v5_nm));
+
+        let plugin = PnpmProviderPlugin::default();
+        plugin.update_runtime_config(
+            Some("socks5://127.0.0.1:1080".to_owned()),
+            vec![dir.to_string_lossy().into_owned()],
+        );
+        let cfg = plugin.config.read().unwrap();
+        assert_eq!(cfg.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(cfg.custom_dirs.len(), 1);
+        drop(cfg);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

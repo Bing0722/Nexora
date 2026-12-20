@@ -14,6 +14,7 @@ pub const fn page_title(page: Page, english: bool) -> &'static str {
     match page {
         Page::Overview => tr(english, "概览", "Overview"),
         Page::Packages => tr(english, "软件包", "Packages"),
+        Page::Plugins => tr(english, "插件", "Plugins"),
         Page::Tasks => tr(english, "后台任务", "Tasks"),
         Page::Logs => tr(english, "运行日志", "Logs"),
         Page::Settings => tr(english, "设置…", "Settings…"),
@@ -24,7 +25,7 @@ pub const fn settings_dialog_title(english: bool) -> &'static str {
     tr(english, "设置", "Settings")
 }
 
-pub const fn job_label(job: Job, english: bool) -> &'static str {
+pub fn job_label(job: &Job, english: bool) -> &'static str {
     match job {
         Job::Load => tr(english, "加载工作站配置", "Load preferences"),
         Job::Check => tr(english, "检查便携目录", "Check portable folder"),
@@ -35,7 +36,7 @@ pub const fn job_label(job: Job, english: bool) -> &'static str {
     }
 }
 
-pub const fn job_code(job: Job) -> &'static str {
+pub fn job_code(job: &Job) -> &'static str {
     match job {
         Job::Load => "settings.load",
         Job::Check => "portable.check",
@@ -858,8 +859,9 @@ pub fn shortcut_desc(english: bool, key: &str) -> &'static str {
     match key {
         "Ctrl+1" => tr(english, "切换到概览", "Go to Overview"),
         "Ctrl+2" => tr(english, "切换到软件包", "Go to Packages"),
-        "Ctrl+3" => tr(english, "切换到后台任务", "Go to Tasks"),
-        "Ctrl+4" => tr(english, "切换到运行日志", "Go to Logs"),
+        "Ctrl+3" => tr(english, "切换到插件管理", "Go to Plugins"),
+        "Ctrl+4" => tr(english, "切换到后台任务", "Go to Tasks"),
+        "Ctrl+5" => tr(english, "切换到运行日志", "Go to Logs"),
         "Ctrl+," => tr(english, "打开设置弹窗", "Open Settings dialog"),
         "Ctrl+B" => tr(english, "展开或收起左侧导航栏", "Toggle sidebar"),
         "F5" => tr(english, "检查便携目录", "Check portable folder"),
@@ -870,6 +872,260 @@ pub fn shortcut_desc(english: bool, key: &str) -> &'static str {
         ),
         _ => "",
     }
+}
+
+// ─────────────────────────── 插件管理与设置文案 ───────────────────────────
+
+pub const fn section_plugins(english: bool) -> &'static str {
+    tr(english, "插件", "Plugins")
+}
+
+pub const fn plugin_search_placeholder(english: bool) -> &'static str {
+    tr(
+        english,
+        "搜索插件名称、ID 或服务…",
+        "Search plugin name, ID, or service…",
+    )
+}
+
+pub const fn plugin_filter_all(english: bool) -> &'static str {
+    tr(english, "全部", "All")
+}
+
+pub const fn plugin_filter_feature(english: bool) -> &'static str {
+    tr(english, "业务插件", "Features")
+}
+
+pub const fn plugin_filter_provider(english: bool) -> &'static str {
+    tr(english, "提供者", "Providers")
+}
+
+pub const fn plugin_kind_feature(english: bool) -> &'static str {
+    tr(english, "业务插件", "Feature")
+}
+
+pub const fn plugin_kind_provider(english: bool) -> &'static str {
+    tr(english, "提供者", "Provider")
+}
+
+pub const fn plugin_state_active(english: bool) -> &'static str {
+    tr(english, "活跃", "Active")
+}
+
+pub const fn plugin_state_standby(english: bool) -> &'static str {
+    tr(english, "待命", "Standby")
+}
+
+pub const fn plugin_state_starting(english: bool) -> &'static str {
+    tr(english, "启动中", "Starting")
+}
+
+pub const fn plugin_state_stopping(english: bool) -> &'static str {
+    tr(english, "停用中", "Stopping")
+}
+
+pub const fn plugin_state_stopped(english: bool) -> &'static str {
+    tr(english, "已停止", "Stopped")
+}
+
+pub const fn plugin_state_disabled(english: bool) -> &'static str {
+    tr(english, "已禁用", "Disabled")
+}
+
+pub const fn plugin_state_failed(english: bool) -> &'static str {
+    tr(english, "失败", "Failed")
+}
+
+pub fn plugin_enabled_summary(enabled: usize, total: usize, english: bool) -> String {
+    if english {
+        format!("{enabled}/{total} enabled")
+    } else {
+        format!("已启用 {enabled} / {total}")
+    }
+}
+
+pub const fn plugin_settings_btn(english: bool) -> &'static str {
+    tr(english, "设置…", "Settings…")
+}
+
+pub const fn plugin_empty_none(english: bool) -> &'static str {
+    tr(english, "暂无已登记的插件", "No registered plugins")
+}
+
+pub const fn plugin_empty_filtered(english: bool) -> &'static str {
+    tr(
+        english,
+        "没有符合筛选条件的插件",
+        "No plugins match the current filters",
+    )
+}
+
+pub const fn plugin_proxy_configured(english: bool) -> &'static str {
+    tr(english, "已配置代理", "Proxy set")
+}
+
+pub fn plugin_custom_dirs_badge(count: usize, english: bool) -> String {
+    if english {
+        format!("{count} custom dir(s)")
+    } else {
+        format!("{count} 个自定义目录")
+    }
+}
+
+pub const fn plugin_proxy_title(english: bool) -> &'static str {
+    tr(english, "网络代理", "Network proxy")
+}
+
+pub const fn plugin_proxy_placeholder(english: bool) -> &'static str {
+    tr(
+        english,
+        "例如 http://127.0.0.1:7890",
+        "e.g. http://127.0.0.1:7890",
+    )
+}
+
+pub const fn plugin_proxy_hint(english: bool) -> &'static str {
+    tr(
+        english,
+        "支持 http://、https://、socks5:// 或 socks5h://，暂不支持内嵌账号密码。",
+        "Supports http://, https://, socks5://, or socks5h:// without embedded credentials.",
+    )
+}
+
+pub const fn plugin_apply_btn(english: bool) -> &'static str {
+    tr(english, "应用", "Apply")
+}
+
+pub const fn plugin_clear_btn(english: bool) -> &'static str {
+    tr(english, "清除", "Clear")
+}
+
+pub const fn plugin_proxy_saved(english: bool) -> &'static str {
+    tr(english, "代理设置已更新。", "Proxy settings updated.")
+}
+
+pub const fn plugin_custom_dirs_title(english: bool) -> &'static str {
+    tr(english, "自定义搜索目录", "Custom search directories")
+}
+
+pub const fn plugin_custom_dirs_hint(english: bool) -> &'static str {
+    tr(
+        english,
+        "自动扫描未命中时，可手动指定安装目录或全局包目录。",
+        "Specify installation or global module folders when auto-discovery misses them.",
+    )
+}
+
+pub const fn plugin_custom_dirs_empty(english: bool) -> &'static str {
+    tr(
+        english,
+        "尚未添加自定义目录。",
+        "No custom directories configured.",
+    )
+}
+
+pub const fn plugin_dir_placeholder(english: bool) -> &'static str {
+    tr(english, "输入本地目录路径…", "Enter a local folder path…")
+}
+
+pub const fn plugin_browse_dir_btn(english: bool) -> &'static str {
+    tr(english, "指定目录…", "Add folder…")
+}
+
+pub const fn plugin_add_btn(english: bool) -> &'static str {
+    tr(english, "添加", "Add")
+}
+
+pub const fn plugin_remove_dir_tooltip(english: bool) -> &'static str {
+    tr(english, "移除目录", "Remove folder")
+}
+
+pub const fn plugin_dir_invalid(english: bool) -> &'static str {
+    tr(
+        english,
+        "目标目录不存在或不是有效文件夹。",
+        "Folder does not exist or is not a valid directory.",
+    )
+}
+
+pub const fn plugin_dir_added(english: bool) -> &'static str {
+    tr(
+        english,
+        "已添加自定义目录，正在重新扫描。",
+        "Custom folder added; rescanning.",
+    )
+}
+
+pub const fn plugin_dir_removed(english: bool) -> &'static str {
+    tr(english, "已移除自定义目录。", "Custom folder removed.")
+}
+
+pub const fn plugin_services_title(english: bool) -> &'static str {
+    tr(english, "提供的服务", "Provided services")
+}
+
+pub const fn plugin_no_extra_settings(english: bool) -> &'static str {
+    tr(
+        english,
+        "此插件暂无额外可配置项，仅支持启用或禁用。",
+        "This plugin has no extra settings beyond enable/disable.",
+    )
+}
+
+pub const fn plugin_toggled_enabled(english: bool) -> &'static str {
+    tr(english, "插件已启用。", "Plugin enabled.")
+}
+
+pub const fn plugin_toggled_disabled(english: bool) -> &'static str {
+    tr(
+        english,
+        "插件已禁用并停用会话。",
+        "Plugin disabled and stopped.",
+    )
+}
+
+pub const fn pkg_manager_disabled_title(english: bool) -> &'static str {
+    tr(
+        english,
+        "软件包插件已禁用",
+        "Package Manager plugin is disabled",
+    )
+}
+
+pub const fn pkg_manager_disabled_desc(english: bool) -> &'static str {
+    tr(
+        english,
+        "重新启用后即可恢复软件包列表查询、升级与卸载。",
+        "Re-enable it to resume package listing, upgrades, and uninstalls.",
+    )
+}
+
+pub const fn pkg_manager_enable_btn(english: bool) -> &'static str {
+    tr(english, "启用软件包插件", "Enable Package Manager")
+}
+
+pub const fn pkg_all_providers_disabled_title(english: bool) -> &'static str {
+    tr(
+        english,
+        "所有软件包提供者均已禁用",
+        "All package providers are disabled",
+    )
+}
+
+pub const fn pkg_all_providers_disabled_desc(english: bool) -> &'static str {
+    tr(
+        english,
+        "请在插件管理页启用至少一个提供者（如 npm 或 pnpm）。",
+        "Enable at least one provider (such as npm or pnpm) in Plugins.",
+    )
+}
+
+pub const fn pkg_goto_plugins_btn(english: bool) -> &'static str {
+    tr(english, "前往插件管理", "Open Plugins")
+}
+
+pub const fn pkg_plugin_settings_btn(english: bool) -> &'static str {
+    tr(english, "插件设置…", "Plugin settings…")
 }
 
 // ─────────────────────────── 通知与更新文案 ───────────────────────────

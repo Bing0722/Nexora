@@ -9,9 +9,11 @@ use gpui_kit::{
         ActiveTheme, Disableable, Icon, Sizable, WindowExt,
         button::{Button, ButtonVariants},
         h_flex,
+        input::Input,
         kbd::Kbd,
         link::Link,
         scroll::ScrollableElement as _,
+        switch::Switch,
         tab::TabBar,
         v_flex,
     },
@@ -28,6 +30,7 @@ use std::time::Duration;
 pub(super) enum SettingsSection {
     #[default]
     Appearance,
+    Plugins,
     Language,
     Portable,
     Updates,
@@ -35,8 +38,9 @@ pub(super) enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Appearance,
+        Self::Plugins,
         Self::Language,
         Self::Portable,
         Self::Updates,
@@ -46,10 +50,11 @@ impl SettingsSection {
     fn index(self) -> usize {
         match self {
             Self::Appearance => 0,
-            Self::Language => 1,
-            Self::Portable => 2,
-            Self::Updates => 3,
-            Self::Shortcuts => 4,
+            Self::Plugins => 1,
+            Self::Language => 2,
+            Self::Portable => 3,
+            Self::Updates => 4,
+            Self::Shortcuts => 5,
         }
     }
 
@@ -59,6 +64,11 @@ impl SettingsSection {
                 "settings-nav-appearance",
                 copy::section_appearance(english),
                 Glyph::Palette,
+            ),
+            Self::Plugins => (
+                "settings-nav-plugins",
+                copy::section_plugins(english),
+                Glyph::Blocks,
             ),
             Self::Language => (
                 "settings-nav-language",
@@ -289,6 +299,7 @@ impl Workstation {
                 SettingsSection::Appearance => {
                     self.settings_appearance(window, cx).into_any_element()
                 }
+                SettingsSection::Plugins => self.settings_plugins(cx).into_any_element(),
                 SettingsSection::Language => self.settings_language(cx).into_any_element(),
                 SettingsSection::Portable => self.settings_portable(cx).into_any_element(),
                 SettingsSection::Updates => self.settings_updates(cx).into_any_element(),
@@ -325,7 +336,7 @@ impl Workstation {
         let preview = theme::preview_colors(preset, system_dark);
         let target_prefs = Preferences {
             theme: preset,
-            ..self.prefs
+            ..self.prefs.clone()
         };
 
         Button::new(SharedString::from(format!("theme-preset-{}", preset.id())))
@@ -345,7 +356,7 @@ impl Workstation {
             .disabled(!self.ready)
             .accessibility_label(copy::theme_name(preset, en))
             .on_click(cx.listener(move |this, _, w, cx| {
-                this.change(target_prefs, w, cx);
+                this.change(target_prefs.clone(), w, cx);
             }))
             .child(
                 v_flex()
@@ -502,14 +513,11 @@ impl Workstation {
                             )
                             .on_click(cx.listener(|this, ix: &usize, w, cx| {
                                 if let Some(&backdrop) = BackdropStyle::ALL.get(*ix) {
-                                    this.change(
-                                        Preferences {
-                                            backdrop,
-                                            ..this.prefs
-                                        },
-                                        w,
-                                        cx,
-                                    );
+                                    let next = Preferences {
+                                        backdrop,
+                                        ..this.prefs.clone()
+                                    };
+                                    this.change(next, w, cx);
                                 }
                             })),
                     )
@@ -549,14 +557,11 @@ impl Workstation {
                                         )
                                         .on_click(cx.listener(|this, ix: &usize, w, cx| {
                                             let toast_placement = ToastPlacement::from_index(*ix);
-                                            this.change(
-                                                Preferences {
-                                                    toast_placement,
-                                                    ..this.prefs
-                                                },
-                                                w,
-                                                cx,
-                                            );
+                                            let next = Preferences {
+                                                toast_placement,
+                                                ..this.prefs.clone()
+                                            };
+                                            this.change(next, w, cx);
                                         })),
                                 )
                                 .child(
@@ -732,14 +737,11 @@ impl Workstation {
                                     )
                                     .on_change(cx.listener(
                                         |this, checked: &bool, w, cx| {
-                                            this.change(
-                                                Preferences {
-                                                    auto_check_updates: *checked,
-                                                    ..this.prefs
-                                                },
-                                                w,
-                                                cx,
-                                            );
+                                            let next = Preferences {
+                                                auto_check_updates: *checked,
+                                                ..this.prefs.clone()
+                                            };
+                                            this.change(next, w, cx);
                                         },
                                     )),
                                 ),
@@ -760,14 +762,11 @@ impl Workstation {
                                     )
                                     .on_change(cx.listener(
                                         |this, checked: &bool, w, cx| {
-                                            this.change(
-                                                Preferences {
-                                                    auto_download_updates: *checked,
-                                                    ..this.prefs
-                                                },
-                                                w,
-                                                cx,
-                                            );
+                                            let next = Preferences {
+                                                auto_download_updates: *checked,
+                                                ..this.prefs.clone()
+                                            };
+                                            this.change(next, w, cx);
                                         },
                                     )),
                                 ),
@@ -829,14 +828,11 @@ impl Workstation {
                         .children(["简体中文", "English"])
                         .on_click(cx.listener(|this, ix: &usize, w, cx| {
                             let english = *ix == 1;
-                            this.change(
-                                Preferences {
-                                    english,
-                                    ..this.prefs
-                                },
-                                w,
-                                cx,
-                            );
+                            let next = Preferences {
+                                english,
+                                ..this.prefs.clone()
+                            };
+                            this.change(next, w, cx);
                         })),
                 ),
         )
@@ -912,7 +908,7 @@ impl Workstation {
                                 .label(if self.checking.is_some() {
                                     copy::checking(en)
                                 } else {
-                                    copy::job_label(Job::Check, en)
+                                    copy::job_label(&Job::Check, en)
                                 })
                                 .disabled(!self.ready || self.checking.is_some())
                                 .on_click(cx.listener(|this, _, w, cx| {
@@ -951,11 +947,362 @@ impl Workstation {
         )
     }
 
+    fn settings_plugins(&self, cx: &Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let en = self.prefs.english;
+        let items = &self.plugins_state.items;
+        if items.is_empty() {
+            return kit::surface_card(cx)
+                .p_6()
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(t.muted_foreground)
+                        .child(copy::plugin_empty_none(en)),
+                )
+                .into_any_element();
+        }
+        let selected_id = self
+            .settings_plugin_id
+            .as_deref()
+            .filter(|id| items.iter().any(|p| p.plugin_id == *id))
+            .unwrap_or(items[0].plugin_id.as_str());
+        let selected = items
+            .iter()
+            .find(|p| p.plugin_id == selected_id)
+            .unwrap_or(&items[0]);
+        let cfg = self.prefs.plugin_settings(&selected.plugin_id);
+        let (state_text, state_tone) = if !cfg.enabled {
+            super::plugins_view::plugin_state_meta("disabled", en)
+        } else {
+            super::plugins_view::plugin_state_meta(&selected.state_label, en)
+        };
+        let plugin_id_toggle = selected.plugin_id.clone();
+        let plugin_id_proxy_apply = selected.plugin_id.clone();
+        let plugin_id_proxy_clear = selected.plugin_id.clone();
+        let plugin_id_dir_browse = selected.plugin_id.clone();
+        let plugin_id_dir_add = selected.plugin_id.clone();
+        let plugin_id_dir_rm = selected.plugin_id.clone();
+
+        let selector = h_flex()
+            .flex_wrap()
+            .gap_1p5()
+            .children(items.iter().map(|p| {
+                let pid = p.plugin_id.clone();
+                let active = p.plugin_id == selected.plugin_id;
+                let enabled = self.prefs.is_plugin_enabled(&p.plugin_id);
+                let btn = Button::new(SharedString::from(format!("settings-plugin-pick-{pid}")))
+                    .xsmall()
+                    .label(if enabled {
+                        p.name.clone()
+                    } else {
+                        format!("{} · {}", p.name, copy::plugin_state_disabled(en))
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.settings_plugin_id = Some(pid.clone());
+                        this.sync_settings_plugin_inputs(&pid, w, cx);
+                        cx.notify();
+                    }));
+                if active { btn.primary() } else { btn.outline() }
+            }));
+
+        let mut card = kit::surface_card(cx).p_5().gap_4().child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(selected.name.clone()),
+                                )
+                                .child(
+                                    kit::StatusPill::new(
+                                        "settings-plugin-kind",
+                                        super::plugins_view::plugin_kind_label(selected.kind, en),
+                                    )
+                                    .tone(kit::Tone::Neutral),
+                                )
+                                .child(
+                                    kit::StatusPill::new("settings-plugin-state", state_text)
+                                        .tone(state_tone),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(t.mono_font_family.clone())
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child(format!("{} · v{}", selected.plugin_id, selected.version)),
+                        ),
+                )
+                .child(
+                    Switch::new("settings-plugin-enabled")
+                        .checked(cfg.enabled)
+                        .disabled(!self.ready)
+                        .accessibility_label(selected.name.clone())
+                        .on_click(cx.listener(move |this, checked: &bool, w, cx| {
+                            this.toggle_plugin_enabled(plugin_id_toggle.clone(), *checked, w, cx);
+                        })),
+                ),
+        );
+
+        if selected.supports_proxy {
+            card = card.child(
+                v_flex()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(copy::plugin_proxy_title(en)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(copy::plugin_proxy_hint(en)),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(
+                                Input::new(&self.plugin_proxy_input).small().cleanable(true),
+                            ))
+                            .child(
+                                Button::new("settings-plugin-proxy-apply")
+                                    .outline()
+                                    .small()
+                                    .label(copy::plugin_apply_btn(en))
+                                    .disabled(!self.ready)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        let raw =
+                                            this.plugin_proxy_input.read(cx).value().to_string();
+                                        this.apply_plugin_proxy(
+                                            plugin_id_proxy_apply.clone(),
+                                            raw,
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-plugin-proxy-clear")
+                                    .ghost()
+                                    .small()
+                                    .label(copy::plugin_clear_btn(en))
+                                    .disabled(!self.ready)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.plugin_proxy_input.update(cx, |input, cx| {
+                                            input.set_value("", w, cx);
+                                        });
+                                        this.apply_plugin_proxy(
+                                            plugin_id_proxy_clear.clone(),
+                                            String::new(),
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .when_some(self.plugin_proxy_error.clone(), |col, err| {
+                        col.child(div().text_xs().text_color(t.danger).child(err))
+                    }),
+            );
+        }
+
+        if selected.supports_custom_dirs {
+            let dir_rows: AnyElement =
+                if cfg.custom_dirs.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child(copy::plugin_custom_dirs_empty(en))
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .gap_1p5()
+                        .children(cfg.custom_dirs.iter().enumerate().map(|(ix, dir)| {
+                            let pid = plugin_id_dir_rm.clone();
+                            let dir_val = dir.clone();
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(t.radius)
+                                .bg(t.secondary.opacity(0.55))
+                                .border_1()
+                                .border_color(t.border.opacity(0.75))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(t.mono_font_family.clone())
+                                        .text_xs()
+                                        .truncate()
+                                        .child(dir.clone()),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "settings-plugin-dir-rm-{ix}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(Glyph::X).xsmall())
+                                    .accessibility_label(copy::plugin_remove_dir_tooltip(en))
+                                    .tooltip(copy::plugin_remove_dir_tooltip(en))
+                                    .disabled(!self.ready)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.remove_plugin_custom_dir(
+                                            pid.clone(),
+                                            dir_val.clone(),
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                        }))
+                        .into_any_element()
+                };
+
+            card =
+                card.child(
+                    v_flex()
+                        .pt_4()
+                        .border_t_1()
+                        .border_color(t.border)
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(copy::plugin_custom_dirs_title(en)),
+                                )
+                                .child(
+                                    Button::new("settings-plugin-dir-browse")
+                                        .outline()
+                                        .xsmall()
+                                        .icon(Icon::new(Glyph::FolderPlus).xsmall())
+                                        .label(copy::plugin_browse_dir_btn(en))
+                                        .disabled(!self.ready)
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            this.browse_and_add_plugin_dir(
+                                                plugin_id_dir_browse.clone(),
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child(copy::plugin_custom_dirs_hint(en)),
+                        )
+                        .child(dir_rows)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(
+                                    Input::new(&self.plugin_dir_input).small().cleanable(true),
+                                ))
+                                .child(
+                                    Button::new("settings-plugin-dir-add")
+                                        .outline()
+                                        .small()
+                                        .label(copy::plugin_add_btn(en))
+                                        .disabled(!self.ready)
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            let raw =
+                                                this.plugin_dir_input.read(cx).value().to_string();
+                                            this.add_plugin_custom_dir(
+                                                plugin_id_dir_add.clone(),
+                                                raw,
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
+                );
+        }
+
+        if !selected.supports_proxy && !selected.supports_custom_dirs {
+            card = card.child(
+                v_flex()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(copy::plugin_no_extra_settings(en)),
+                    )
+                    .when(!selected.services.is_empty(), |col| {
+                        col.child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.muted_foreground)
+                                        .child(copy::plugin_services_title(en)),
+                                )
+                                .child(h_flex().flex_wrap().gap_1p5().children(
+                                    selected.services.iter().map(|svc| {
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(t.radius)
+                                            .bg(t.muted)
+                                            .font_family(t.mono_font_family.clone())
+                                            .text_xs()
+                                            .child(svc.clone())
+                                    }),
+                                )),
+                        )
+                    }),
+            );
+        }
+
+        v_flex()
+            .gap_3()
+            .child(selector)
+            .child(card)
+            .into_any_element()
+    }
+
     fn settings_shortcuts(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         let en = self.prefs.english;
         let shortcuts = [
-            "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+,", "Ctrl+B", "F5", "Esc",
+            "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+,", "Ctrl+B", "F5", "Esc",
         ];
 
         kit::surface_card(cx)

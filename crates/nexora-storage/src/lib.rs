@@ -3,10 +3,12 @@ mod state_db;
 
 use nexora_core::{
     BackdropStyle, DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, Job, PackageSnapshot,
-    Preferences, SnapshotStorageError, Storage, ThemePreset, ToastPlacement,
+    PluginSettings, Preferences, SnapshotStorageError, Storage, ThemePreset, ToastPlacement,
+    normalize_custom_dirs, validate_proxy_url,
 };
 pub use state_db::STATE_DB_SCHEMA_VERSION;
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -23,6 +25,76 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
+fn valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+        })
+}
+
+fn parse_plugins(value: Option<&toml::Value>) -> io::Result<BTreeMap<String, PluginSettings>> {
+    let mut plugins = BTreeMap::new();
+    let Some(raw_map) = value else {
+        return Ok(plugins);
+    };
+    let table = raw_map.as_table().ok_or_else(invalid)?;
+    for (plugin_id, entry) in table {
+        if !valid_plugin_id(plugin_id) {
+            return Err(invalid());
+        }
+        let cfg = entry.as_table().ok_or_else(invalid)?;
+        if !cfg
+            .keys()
+            .all(|k| matches!(k.as_str(), "enabled" | "proxy" | "custom_dirs"))
+        {
+            return Err(invalid());
+        }
+        let enabled = match cfg.get("enabled") {
+            None => true,
+            Some(v) => v.as_bool().ok_or_else(invalid)?,
+        };
+        let proxy = match cfg.get("proxy") {
+            None => None,
+            Some(v) => {
+                let s = v.as_str().ok_or_else(invalid)?;
+                validate_proxy_url(s).map_err(|_| invalid())?
+            }
+        };
+        let custom_dirs = match cfg.get("custom_dirs") {
+            None => Vec::new(),
+            Some(v) => {
+                let arr = v.as_array().ok_or_else(invalid)?;
+                if arr.len() > 32 {
+                    return Err(invalid());
+                }
+                let mut raw_dirs = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item.as_str().ok_or_else(invalid)?;
+                    if s.trim().is_empty()
+                        || s.contains('\0')
+                        || s.contains('\r')
+                        || s.contains('\n')
+                    {
+                        return Err(invalid());
+                    }
+                    raw_dirs.push(s.to_owned());
+                }
+                normalize_custom_dirs(raw_dirs)
+            }
+        };
+        let parsed = PluginSettings {
+            enabled,
+            proxy,
+            custom_dirs,
+        };
+        if parsed != PluginSettings::default() {
+            plugins.insert(plugin_id.clone(), parsed);
+        }
+    }
+    Ok(plugins)
+}
+
 fn parse(text: &str) -> io::Result<Preferences> {
     let cfg = toml::from_str::<toml::Table>(text).map_err(|_| invalid())?;
     // 严格拒绝未知键，避免静默忽略未来字段或拼写错误。
@@ -36,6 +108,7 @@ fn parse(text: &str) -> io::Result<Preferences> {
                 | "toast_placement"
                 | "auto_check_updates"
                 | "auto_download_updates"
+                | "plugins"
         )
     }) {
         return Err(invalid());
@@ -76,6 +149,7 @@ fn parse(text: &str) -> io::Result<Preferences> {
         None => false,
         Some(value) => value.as_bool().ok_or_else(invalid)?,
     };
+    let plugins = parse_plugins(cfg.get("plugins"))?;
     Ok(Preferences {
         theme,
         backdrop,
@@ -83,6 +157,7 @@ fn parse(text: &str) -> io::Result<Preferences> {
         toast_placement,
         auto_check_updates,
         auto_download_updates,
+        plugins,
     })
 }
 
@@ -130,7 +205,7 @@ impl Portable {
     fn read(&self) -> io::Result<String> {
         let path = self.settings();
         local(&path)?;
-        if path.metadata()?.len() > 16384 {
+        if path.metadata()?.len() > 65536 {
             return Err(invalid());
         }
         fs::read_to_string(path)
@@ -166,7 +241,7 @@ impl Storage for Portable {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let p = Preferences::default();
-                self.save(p)?;
+                self.save(p.clone())?;
                 Ok(p)
             }
             Err(e) => Err(e),
@@ -179,9 +254,29 @@ impl Storage for Portable {
         let placement = p.toast_placement.id();
         let auto_check = p.auto_check_updates;
         let auto_download = p.auto_download_updates;
-        let text = format!(
+        let mut text = format!(
             "schema = 1\ntheme = \"{theme}\"\nbackdrop = \"{backdrop}\"\nlanguage = \"{language}\"\ntoast_placement = \"{placement}\"\nauto_check_updates = {auto_check}\nauto_download_updates = {auto_download}\n"
         );
+        for (plugin_id, cfg) in &p.plugins {
+            if cfg == &PluginSettings::default() {
+                continue;
+            }
+            let key = toml::Value::String(plugin_id.clone()).to_string();
+            text.push_str(&format!("\n[plugins.{key}]\nenabled = {}\n", cfg.enabled));
+            if let Some(ref proxy) = cfg.proxy {
+                let proxy_val = toml::Value::String(proxy.clone()).to_string();
+                text.push_str(&format!("proxy = {proxy_val}\n"));
+            }
+            if !cfg.custom_dirs.is_empty() {
+                let list: Vec<toml::Value> = cfg
+                    .custom_dirs
+                    .iter()
+                    .map(|d| toml::Value::String(d.clone()))
+                    .collect();
+                let list_val = toml::Value::Array(list).to_string();
+                text.push_str(&format!("custom_dirs = {list_val}\n"));
+            }
+        }
         self.temporary(text.as_bytes(), |temp| {
             // 未成功读取过的文件（包括未来版本）和外部修改都不能被默认设置覆盖。
             match (&self.loaded, self.read()) {
@@ -311,8 +406,9 @@ mod tests {
             toast_placement: ToastPlacement::BottomLeft,
             auto_check_updates: false,
             auto_download_updates: true,
+            plugins: BTreeMap::new(),
         };
-        store.save(p).unwrap();
+        store.save(p.clone()).unwrap();
         assert_eq!(store.load().unwrap(), p);
         store.check().unwrap();
         assert_eq!(fs::read_dir(&store.root).unwrap().count(), 1);
@@ -424,5 +520,39 @@ mod tests {
             store.load_view_schema("packages").unwrap().as_deref(),
             Some(schema)
         );
+    }
+
+    #[test]
+    fn plugin_settings_round_trip_with_windows_paths_and_proxy() {
+        let store = &mut Fixture::new("plugin-prefs").0;
+        let mut prefs = Preferences::default();
+        prefs.set_plugin_settings(
+            "nexora.provider-npm",
+            PluginSettings {
+                enabled: false,
+                proxy: Some("http://127.0.0.1:7890".to_owned()),
+                custom_dirs: vec![
+                    r"D:\Tools\node-custom".to_owned(),
+                    r"C:\Users\demo\AppData\Roaming\npm".to_owned(),
+                ],
+            },
+        );
+        store.save(prefs.clone()).unwrap();
+        assert_eq!(store.load().unwrap(), prefs);
+    }
+
+    #[test]
+    fn rejects_unknown_plugin_key_and_proxy_with_credentials() {
+        let store = &mut Fixture::new("plugin-invalid").0;
+        for bad in [
+            "schema = 1\ntheme = 'obsidian'\nlanguage = 'zh-CN'\n[plugins.\"nexora.provider-npm\"]\nunknown = true\n",
+            "schema = 1\ntheme = 'obsidian'\nlanguage = 'zh-CN'\n[plugins.\"nexora.provider-npm\"]\nproxy = 'http://user:pass@127.0.0.1:7890'\n",
+            "schema = 1\ntheme = 'obsidian'\nlanguage = 'zh-CN'\n[plugins.\"Bad ID\"]\nenabled = false\n",
+            "schema = 1\ntheme = 'obsidian'\nlanguage = 'zh-CN'\n[plugins.\"nexora.provider-npm\"]\ncustom_dirs = ['']\n",
+        ] {
+            fs::write(store.settings(), bad).unwrap();
+            assert!(store.load().is_err(), "应拒绝非法插件配置：{bad}");
+            assert_eq!(store.read().unwrap(), bad);
+        }
     }
 }

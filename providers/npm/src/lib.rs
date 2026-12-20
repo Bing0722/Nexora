@@ -15,7 +15,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 /// 插件稳定标识。
@@ -93,12 +93,32 @@ impl NpmCommandRunner for NoopNpmRunner {
     }
 }
 
+/// npm 提供者运行时可热更新配置（代理与用户自定义目录）。
+#[derive(Clone, Debug, Default)]
+pub struct NpmRuntimeConfig {
+    /// 可选 HTTP/HTTPS/SOCKS5 代理地址（仅注入子进程环境变量）。
+    pub proxy: Option<String>,
+    /// 用户显式指定的额外 npm/node 或 `node_modules` 目录列表。
+    pub custom_dirs: Vec<String>,
+}
+
 /// 直接调用系统 `node`/`npm` 的执行器（不经 shell 拼接、Windows 隐藏控制台窗口）。
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemNpmRunner;
+#[derive(Clone, Debug, Default)]
+pub struct SystemNpmRunner {
+    config: Arc<RwLock<NpmRuntimeConfig>>,
+}
 
 impl SystemNpmRunner {
-    fn build_command(npm_bin: &Path, node_dir: Option<&Path>, args: &[String]) -> Command {
+    fn with_config(config: Arc<RwLock<NpmRuntimeConfig>>) -> Self {
+        Self { config }
+    }
+
+    fn build_command(
+        npm_bin: &Path,
+        node_dir: Option<&Path>,
+        args: &[String],
+        proxy: Option<&str>,
+    ) -> Command {
         // Windows 下优先以同级 node.exe 直接运行 npm-cli.js，避开 .cmd 包装器的引号与 shell 风险。
         let sibling_dir = node_dir.or_else(|| npm_bin.parent());
         let mut cmd = if let Some(dir) = sibling_dir
@@ -126,6 +146,19 @@ impl SystemNpmRunner {
             }
         }
 
+        if let Some(proxy_url) = proxy {
+            for key in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "npm_config_proxy",
+                "npm_config_https_proxy",
+            ] {
+                cmd.env(key, proxy_url);
+            }
+        }
+
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -136,12 +169,14 @@ impl SystemNpmRunner {
     }
 
     fn execute(
+        &self,
         npm_bin: &Path,
         node_dir: Option<&Path>,
         args: &[String],
         timeout: Duration,
     ) -> Result<(Option<i32>, String, String), String> {
-        let mut cmd = Self::build_command(npm_bin, node_dir, args);
+        let proxy = self.config.read().ok().and_then(|cfg| cfg.proxy.clone());
+        let mut cmd = Self::build_command(npm_bin, node_dir, args, proxy.as_deref());
         let mut child = cmd.spawn().map_err(|err| format!("无法启动 npm：{err}"))?;
 
         let stdout_handle = child.stdout.take().map(|pipe| {
@@ -227,7 +262,9 @@ fn locate_direct_npm_cli(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 impl NpmCommandRunner for SystemNpmRunner {
     fn global_root(&self, npm_bin: &Path, node_dir: Option<&Path>) -> Option<PathBuf> {
         let args = vec!["root".to_owned(), "-g".to_owned()];
-        let (code, stdout, _) = Self::execute(npm_bin, node_dir, &args, ROOT_PROBE_TIMEOUT).ok()?;
+        let (code, stdout, _) = self
+            .execute(npm_bin, node_dir, &args, ROOT_PROBE_TIMEOUT)
+            .ok()?;
         if code != Some(0) {
             return None;
         }
@@ -246,7 +283,7 @@ impl NpmCommandRunner for SystemNpmRunner {
         timeout: Duration,
     ) -> Result<Value, String> {
         let args = vec!["outdated".to_owned(), "-g".to_owned(), "--json".to_owned()];
-        let (code, stdout, stderr) = Self::execute(npm_bin, node_dir, &args, timeout)?;
+        let (code, stdout, stderr) = self.execute(npm_bin, node_dir, &args, timeout)?;
         // npm outdated 在存在可升级包时按约定返回退出码 1。
         if !matches!(code, Some(0) | Some(1)) {
             return Err(summarize_command_error(&stderr, &stdout, code));
@@ -266,7 +303,7 @@ impl NpmCommandRunner for SystemNpmRunner {
         args: &[String],
         timeout: Duration,
     ) -> Result<String, String> {
-        let (code, stdout, stderr) = Self::execute(npm_bin, node_dir, args, timeout)?;
+        let (code, stdout, stderr) = self.execute(npm_bin, node_dir, args, timeout)?;
         if code == Some(0) {
             let line = stdout
                 .lines()
@@ -297,12 +334,14 @@ fn summarize_command_error(stderr: &str, stdout: &str, code: Option<i32>) -> Str
 #[derive(Clone)]
 pub struct NpmProviderPlugin {
     runner: Arc<dyn NpmCommandRunner>,
+    config: Arc<RwLock<NpmRuntimeConfig>>,
 }
 
 impl Default for NpmProviderPlugin {
     fn default() -> Self {
         Self {
             runner: Arc::new(NoopNpmRunner),
+            config: Arc::new(RwLock::new(NpmRuntimeConfig::default())),
         }
     }
 }
@@ -310,14 +349,27 @@ impl Default for NpmProviderPlugin {
 impl NpmProviderPlugin {
     /// 创建启用真实 [`SystemNpmRunner`] 的 npm Provider。
     pub fn system() -> Self {
+        let config = Arc::new(RwLock::new(NpmRuntimeConfig::default()));
         Self {
-            runner: Arc::new(SystemNpmRunner),
+            runner: Arc::new(SystemNpmRunner::with_config(Arc::clone(&config))),
+            config,
         }
     }
 
     /// 创建使用自定义 [`NpmCommandRunner`] 的 npm Provider（供测试替换）。
     pub fn with_runner(runner: Arc<dyn NpmCommandRunner>) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            config: Arc::new(RwLock::new(NpmRuntimeConfig::default())),
+        }
+    }
+
+    /// 热更新代理地址与用户指定的额外目录列表。
+    pub fn update_runtime_config(&self, proxy: Option<String>, custom_dirs: Vec<String>) {
+        if let Ok(mut cfg) = self.config.write() {
+            cfg.proxy = proxy;
+            cfg.custom_dirs = custom_dirs;
+        }
     }
 }
 
@@ -597,9 +649,45 @@ impl NpmProviderPlugin {
             Err(err) => return Err(err),
         }
 
+        let custom_dirs = self
+            .config
+            .read()
+            .map(|c| c.custom_dirs.clone())
+            .unwrap_or_default();
+        for raw_dir in custom_dirs {
+            let dir = PathBuf::from(raw_dir.trim());
+            if !dir.is_dir() {
+                continue;
+            }
+            let npm_bin = find_custom_npm_executable(&dir);
+            let nm_path = if let Some(ref bin) = npm_bin {
+                self.runner
+                    .global_root(bin, Some(&dir))
+                    .or_else(|| resolve_custom_npm_modules_dir(&dir))
+            } else {
+                resolve_custom_npm_modules_dir(&dir)
+            };
+            let Some(nm_path) = nm_path else {
+                continue;
+            };
+            let key = normalize_path_key(&nm_path);
+            if roots_by_key.contains_key(&key) {
+                continue;
+            }
+            upsert_root(
+                &mut roots_by_key,
+                key,
+                nm_path,
+                None,
+                false,
+                npm_bin.map(|p| p.to_string_lossy().into_owned()),
+                "custom".to_owned(),
+            );
+        }
+
         let runtime_effectively_unavailable =
             !runtime_service_available || (runtime_env_unavailable && runtimes_by_root.is_empty());
-        if runtime_effectively_unavailable && !env_service_available {
+        if runtime_effectively_unavailable && !env_service_available && roots_by_key.is_empty() {
             return Err(RpcError::service_unavailable(SERVICE_PROVIDER_NPM_LIST));
         }
 
@@ -686,7 +774,7 @@ impl NpmProviderPlugin {
                     )
                 }
                 _ => {
-                    if runtime_service_available {
+                    if runtime_service_available && root.source != "custom" {
                         push_warning("orphan_npm_prefix");
                     }
                     (
@@ -723,6 +811,7 @@ impl NpmProviderPlugin {
             let global_nm_str = root.path.to_string_lossy().into_owned();
             let display_label = match node_version.as_deref() {
                 Some(ver) => format!("Node {ver}"),
+                None if eff_source == "custom" => "npm (自定义)".to_owned(),
                 None => {
                     if eff_active {
                         "npm (当前 PATH)".to_owned()
@@ -1465,6 +1554,37 @@ fn normalize_path_key(path: &Path) -> String {
     }
 }
 
+fn find_custom_npm_executable(dir: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let names = ["npm.cmd", "npm.CMD", "npm"];
+    #[cfg(not(windows))]
+    let names = ["npm"];
+    for base in [dir.to_path_buf(), dir.join("bin")] {
+        for name in names {
+            let candidate = base.join(name);
+            if fs::metadata(&candidate).is_ok_and(|meta| meta.is_file()) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_custom_npm_modules_dir(dir: &Path) -> Option<PathBuf> {
+    let direct_nm = dir.join("node_modules");
+    if direct_nm.is_dir() {
+        return Some(direct_nm);
+    }
+    let is_nm = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("node_modules"));
+    if is_nm && dir.is_dir() {
+        return Some(dir.to_path_buf());
+    }
+    resolve_global_node_modules(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1548,6 +1668,29 @@ mod tests {
             Some("https://www.typescriptlang.org/")
         );
         assert_eq!(meta2.bins, vec!["typescript"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_dir_resolves_modules_and_updates_runtime_config() {
+        let dir = std::env::temp_dir().join(format!("nexora-npm-custom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let nm = dir.join("node_modules");
+        fs::create_dir_all(&nm).unwrap();
+
+        assert_eq!(resolve_custom_npm_modules_dir(&dir), Some(nm.clone()));
+        assert_eq!(resolve_custom_npm_modules_dir(&nm), Some(nm));
+
+        let plugin = NpmProviderPlugin::default();
+        plugin.update_runtime_config(
+            Some("http://127.0.0.1:7890".to_owned()),
+            vec![dir.to_string_lossy().into_owned()],
+        );
+        let cfg = plugin.config.read().unwrap();
+        assert_eq!(cfg.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(cfg.custom_dirs.len(), 1);
+        drop(cfg);
 
         let _ = fs::remove_dir_all(&dir);
     }

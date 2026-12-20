@@ -2,6 +2,7 @@
 mod copy;
 mod kit;
 mod packages_dialogs;
+mod plugins_view;
 mod schema_view;
 mod settings;
 mod theme;
@@ -11,13 +12,13 @@ mod view;
 
 use gpui_kit::{
     base::motion::TransitionState,
-    component::{TitleBar, WindowExt},
+    component::{TitleBar, WindowExt, input::InputState},
     *,
 };
 use nexora_core::{
     Command, Commands, Event, Job, PACKAGE_PROVIDER_NPM, PACKAGE_PROVIDER_PNPM, PackageHostEvent,
     PackageQueryResult, PackagesHost, Page, Preferences, Receipt, Receiver, Release, ThemePreset,
-    Updates,
+    Updates, validate_proxy_url,
 };
 use settings::SettingsSection;
 use std::{
@@ -31,6 +32,7 @@ gpui_kit::actions!(
     [
         OpenOverview,
         OpenPackages,
+        OpenPlugins,
         OpenTasks,
         OpenLogs,
         OpenSettings,
@@ -53,8 +55,9 @@ pub fn run(
         cx.bind_keys([
             KeyBinding::new("ctrl-1", OpenOverview, Some("Nexora")),
             KeyBinding::new("ctrl-2", OpenPackages, Some("Nexora")),
-            KeyBinding::new("ctrl-3", OpenTasks, Some("Nexora")),
-            KeyBinding::new("ctrl-4", OpenLogs, Some("Nexora")),
+            KeyBinding::new("ctrl-3", OpenPlugins, Some("Nexora")),
+            KeyBinding::new("ctrl-4", OpenTasks, Some("Nexora")),
+            KeyBinding::new("ctrl-5", OpenLogs, Some("Nexora")),
             KeyBinding::new("ctrl-,", OpenSettings, Some("Nexora")),
             KeyBinding::new("ctrl-b", ToggleSidebar, Some("Nexora")),
             KeyBinding::new("f5", CheckPortable, Some("Nexora")),
@@ -116,6 +119,11 @@ struct Workstation {
     page_epoch: u64,
     prefs: Preferences,
     settings_section: SettingsSection,
+    settings_plugin_id: Option<String>,
+    plugin_proxy_input: Entity<InputState>,
+    plugin_dir_input: Entity<InputState>,
+    plugin_proxy_error: Option<String>,
+    plugins_state: plugins_view::PluginsViewState,
     sidebar_collapsed: bool,
     sidebar_anim: TransitionState<f32>,
     nav_anim: TransitionState<f32>,
@@ -207,6 +215,13 @@ impl Workstation {
         .detach();
         let initial_release = updates.snapshot();
         let packages = schema_view::PackagesSchemaState::new(window, cx);
+        let plugins_state = plugins_view::PluginsViewState::new(window, cx);
+        let plugin_proxy_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(copy::plugin_proxy_placeholder(false))
+        });
+        let plugin_dir_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(copy::plugin_dir_placeholder(false)));
+        let _ = packages_host.request_list_plugins();
         let mut this = Self {
             commands,
             updates,
@@ -218,6 +233,11 @@ impl Workstation {
             page_epoch: 0,
             prefs: Preferences::default(),
             settings_section: SettingsSection::default(),
+            settings_plugin_id: None,
+            plugin_proxy_input,
+            plugin_dir_input,
+            plugin_proxy_error: None,
+            plugins_state,
             sidebar_collapsed: false,
             sidebar_anim: TransitionState::default(),
             nav_anim: TransitionState::default(),
@@ -245,7 +265,7 @@ impl Workstation {
 
     fn send(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.rejected = false;
-        match self.commands.dispatch(cmd) {
+        match self.commands.dispatch(cmd.clone()) {
             Ok(Receipt::Opened(Page::Settings)) => self.open_settings_dialog(window, cx),
             Ok(Receipt::Opened(page)) => {
                 if window.has_active_dialog(cx) {
@@ -256,9 +276,16 @@ impl Workstation {
                     self.page_epoch = self.page_epoch.wrapping_add(1);
                     if page == Page::Packages
                         && self.ready
+                        && self.prefs.is_plugin_enabled("nexora.package-manager")
+                        && self
+                            .prefs
+                            .is_plugin_enabled(self.packages.active_provider.plugin_id())
                         && !self.packages.active().has_live_scanned
                     {
                         self.refresh_packages_all(false, window, cx);
+                    }
+                    if page == Page::Plugins {
+                        let _ = self.packages_host.request_list_plugins();
                     }
                 }
             }
@@ -306,8 +333,15 @@ impl Workstation {
         }
         if self.prefs.english != prefs.english {
             self.packages.sync_locale(prefs.english, window, cx);
+            self.plugins_state.sync_locale(prefs.english, window, cx);
+            self.plugin_proxy_input.update(cx, |input, cx| {
+                input.set_placeholder(copy::plugin_proxy_placeholder(prefs.english), window, cx);
+            });
+            self.plugin_dir_input.update(cx, |input, cx| {
+                input.set_placeholder(copy::plugin_dir_placeholder(prefs.english), window, cx);
+            });
         }
-        self.prefs = prefs;
+        self.prefs = prefs.clone();
         theme::sync(&self.prefs, window, cx);
         self.send(Command::Run(Job::Save(prefs)), window, cx);
         if self.rejected {
@@ -347,11 +381,29 @@ impl Workstation {
                             if *p != self.prefs {
                                 if p.english != self.prefs.english {
                                     self.packages.sync_locale(p.english, window, cx);
+                                    self.plugins_state.sync_locale(p.english, window, cx);
+                                    self.plugin_proxy_input.update(cx, |input, cx| {
+                                        input.set_placeholder(
+                                            copy::plugin_proxy_placeholder(p.english),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                    self.plugin_dir_input.update(cx, |input, cx| {
+                                        input.set_placeholder(
+                                            copy::plugin_dir_placeholder(p.english),
+                                            window,
+                                            cx,
+                                        );
+                                    });
                                 }
-                                self.prefs = *p;
+                                self.prefs = p.clone();
                                 theme::sync(&self.prefs, window, cx);
                             }
                         }
+                        let _ = self
+                            .packages_host
+                            .apply_plugin_configs(self.prefs.plugins.clone());
                         self.refresh_packages_schema(false, window, cx);
                         self.send(
                             Command::Run(Job::LoadPackageSnapshot(PACKAGE_PROVIDER_NPM)),
@@ -363,7 +415,12 @@ impl Workstation {
                             window,
                             cx,
                         );
-                        if !self.packages.npm.has_live_scanned {
+                        let pkg_mgr_enabled =
+                            self.prefs.is_plugin_enabled("nexora.package-manager");
+                        if pkg_mgr_enabled
+                            && self.prefs.is_plugin_enabled("nexora.provider-npm")
+                            && !self.packages.npm.has_live_scanned
+                        {
                             self.refresh_provider_packages(
                                 schema_view::PackageProviderId::Npm,
                                 false,
@@ -371,7 +428,10 @@ impl Workstation {
                                 cx,
                             );
                         }
-                        if !self.packages.pnpm.has_live_scanned {
+                        if pkg_mgr_enabled
+                            && self.prefs.is_plugin_enabled("nexora.provider-pnpm")
+                            && !self.packages.pnpm.has_live_scanned
+                        {
                             self.refresh_provider_packages(
                                 schema_view::PackageProviderId::Pnpm,
                                 false,
@@ -412,7 +472,7 @@ impl Workstation {
                             cx,
                             kind,
                             self.prefs.toast_placement,
-                            copy::job_label(Job::Check, en),
+                            copy::job_label(&Job::Check, en),
                             msg,
                         );
                     }
@@ -542,6 +602,17 @@ impl Workstation {
         cx: &mut Context<Self>,
     ) {
         match event {
+            PackageHostEvent::PluginsUpdated(list) => {
+                let valid = self
+                    .settings_plugin_id
+                    .as_deref()
+                    .is_some_and(|id| list.iter().any(|p| p.plugin_id == id));
+                if !valid {
+                    self.settings_plugin_id = list.first().map(|p| p.plugin_id.clone());
+                }
+                self.plugins_state.items = list;
+                cx.notify();
+            }
             PackageHostEvent::Refreshed(result) => self.receive_packages(result, window, cx),
             PackageHostEvent::OutdatedChecked {
                 provider,
@@ -757,5 +828,237 @@ impl Workstation {
             _ => {}
         }
         cx.notify();
+    }
+
+    pub(crate) fn sync_settings_plugin_inputs(
+        &mut self,
+        plugin_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.prefs.plugin_settings(plugin_id);
+        let proxy_val = cfg.proxy.unwrap_or_default();
+        self.plugin_proxy_input.update(cx, |input, cx| {
+            input.set_value(proxy_val, window, cx);
+        });
+        self.plugin_dir_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.plugin_proxy_error = None;
+    }
+
+    pub(crate) fn open_plugin_settings(
+        &mut self,
+        plugin_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_section = SettingsSection::Plugins;
+        self.settings_plugin_id = Some(plugin_id.clone());
+        self.sync_settings_plugin_inputs(&plugin_id, window, cx);
+        if !window.has_active_dialog(cx) {
+            self.open_settings_dialog(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_plugin_enabled(
+        &mut self,
+        plugin_id: String,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let en = self.prefs.english;
+        let mut next = self.prefs.clone();
+        let mut cfg = next.plugin_settings(&plugin_id);
+        cfg.enabled = enabled;
+        next.set_plugin_settings(&plugin_id, cfg);
+        self.change(next, window, cx);
+        let _ = self
+            .packages_host
+            .apply_plugin_configs(self.prefs.plugins.clone());
+
+        if enabled {
+            if plugin_id == "nexora.package-manager" {
+                let active = self.packages.active_provider;
+                if self.prefs.is_plugin_enabled(active.plugin_id()) {
+                    self.refresh_provider_packages(active, false, window, cx);
+                }
+            } else if let Some(provider) =
+                schema_view::PackageProviderId::from_plugin_id(&plugin_id)
+                && self.prefs.is_plugin_enabled("nexora.package-manager")
+            {
+                self.refresh_provider_packages(provider, false, window, cx);
+            }
+        } else if self.packages.active_provider.plugin_id() == plugin_id
+            && let Some(fallback) = schema_view::PackageProviderId::ALL
+                .into_iter()
+                .find(|p| self.prefs.is_plugin_enabled(p.plugin_id()))
+        {
+            self.switch_packages_provider(fallback, window, cx);
+        }
+
+        toast::push(
+            window,
+            cx,
+            toast::ToastKind::Info,
+            self.prefs.toast_placement,
+            copy::section_plugins(en),
+            if enabled {
+                copy::plugin_toggled_enabled(en)
+            } else {
+                copy::plugin_toggled_disabled(en)
+            },
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn apply_plugin_proxy(
+        &mut self,
+        plugin_id: String,
+        raw_proxy: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let en = self.prefs.english;
+        match validate_proxy_url(&raw_proxy) {
+            Ok(proxy) => {
+                self.plugin_proxy_error = None;
+                let mut next = self.prefs.clone();
+                let mut cfg = next.plugin_settings(&plugin_id);
+                cfg.proxy = proxy;
+                next.set_plugin_settings(&plugin_id, cfg);
+                self.change(next, window, cx);
+                let _ = self
+                    .packages_host
+                    .apply_plugin_configs(self.prefs.plugins.clone());
+                toast::push(
+                    window,
+                    cx,
+                    toast::ToastKind::Success,
+                    self.prefs.toast_placement,
+                    copy::plugin_proxy_title(en),
+                    copy::plugin_proxy_saved(en),
+                );
+            }
+            Err(msg) => {
+                self.plugin_proxy_error = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn add_plugin_custom_dir(
+        &mut self,
+        plugin_id: String,
+        raw_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let en = self.prefs.english;
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !std::path::Path::new(trimmed).is_dir() {
+            toast::push(
+                window,
+                cx,
+                toast::ToastKind::Warning,
+                self.prefs.toast_placement,
+                copy::plugin_custom_dirs_title(en),
+                copy::plugin_dir_invalid(en),
+            );
+            return;
+        }
+        let mut next = self.prefs.clone();
+        let mut cfg = next.plugin_settings(&plugin_id);
+        cfg.custom_dirs.push(trimmed.to_owned());
+        next.set_plugin_settings(&plugin_id, cfg);
+        self.change(next, window, cx);
+        let _ = self
+            .packages_host
+            .apply_plugin_configs(self.prefs.plugins.clone());
+        self.plugin_dir_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        if let Some(provider) = schema_view::PackageProviderId::from_plugin_id(&plugin_id)
+            && self.prefs.is_plugin_enabled("nexora.package-manager")
+            && self.prefs.is_plugin_enabled(&plugin_id)
+        {
+            self.refresh_provider_packages(provider, false, window, cx);
+        }
+        toast::push(
+            window,
+            cx,
+            toast::ToastKind::Success,
+            self.prefs.toast_placement,
+            copy::plugin_custom_dirs_title(en),
+            copy::plugin_dir_added(en),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn remove_plugin_custom_dir(
+        &mut self,
+        plugin_id: String,
+        dir: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let en = self.prefs.english;
+        let mut next = self.prefs.clone();
+        let mut cfg = next.plugin_settings(&plugin_id);
+        cfg.custom_dirs.retain(|d| d != &dir);
+        next.set_plugin_settings(&plugin_id, cfg);
+        self.change(next, window, cx);
+        let _ = self
+            .packages_host
+            .apply_plugin_configs(self.prefs.plugins.clone());
+        if let Some(provider) = schema_view::PackageProviderId::from_plugin_id(&plugin_id)
+            && self.prefs.is_plugin_enabled("nexora.package-manager")
+            && self.prefs.is_plugin_enabled(&plugin_id)
+        {
+            self.refresh_provider_packages(provider, false, window, cx);
+        }
+        toast::push(
+            window,
+            cx,
+            toast::ToastKind::Info,
+            self.prefs.toast_placement,
+            copy::plugin_custom_dirs_title(en),
+            copy::plugin_dir_removed(en),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn browse_and_add_plugin_dir(
+        &mut self,
+        plugin_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = SharedString::from(copy::plugin_browse_dir_btn(self.prefs.english));
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt),
+        });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let path_str = first.to_string_lossy().into_owned();
+                let _ = window_handle.update(cx, |_, w, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.add_plugin_custom_dir(plugin_id, path_str, w, cx);
+                    });
+                });
+            }
+        })
+        .detach();
     }
 }

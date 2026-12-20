@@ -15,16 +15,17 @@ pub use snapshots::{
     DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, NpmInstallation, PACKAGE_PROVIDER_NPM,
     PACKAGE_PROVIDER_PNPM, PackageBatchMutationItem, PackageHostEvent, PackageMutationKind,
     PackageMutationRequest, PackageOutdatedEntry, PackageQueryError, PackageQueryExecutor,
-    PackageQueryResult, PackageSnapshot, PackagesHost, PackagesHostWorker, SnapshotStorageError,
-    open_local_directory, start_packages_host,
+    PackageQueryResult, PackageSnapshot, PackagesHost, PackagesHostWorker, PluginRuntimeInfo,
+    SnapshotStorageError, open_local_directory, start_packages_host,
 };
-use std::{io, thread, time::SystemTime};
+use std::{collections::BTreeMap, io, thread, time::SystemTime};
 pub use updater::{PendingInstall, UpdateFailure, cleanup_stale_updates};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Overview,
     Packages,
+    Plugins,
     Tasks,
     Logs,
     Settings,
@@ -35,6 +36,7 @@ impl Page {
         match self {
             Self::Overview => "overview",
             Self::Packages => "packages",
+            Self::Plugins => "plugins",
             Self::Tasks => "tasks",
             Self::Logs => "logs",
             Self::Settings => "settings",
@@ -213,8 +215,89 @@ impl ToastPlacement {
     }
 }
 
+/// 单个插件的可持久化用户配置（启停状态、网络代理与自定义搜索目录）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginSettings {
+    /// 是否启用该插件（默认启用）。
+    pub enabled: bool,
+    /// 可选网络代理地址（仅允许 `http://` / `https://` / `socks5://` / `socks5h://`，禁止内嵌账号密码）。
+    pub proxy: Option<String>,
+    /// 用户显式指定的额外本地目录列表（自动去重并忽略空白项）。
+    pub custom_dirs: Vec<String>,
+}
+
+impl Default for PluginSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            proxy: None,
+            custom_dirs: Vec::new(),
+        }
+    }
+}
+
+/// 校验插件网络代理地址；空白返回 `Ok(None)`，拒绝内嵌凭据或非法协议。
+pub fn validate_proxy_url(raw: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 256 {
+        return Err("代理地址过长（最多 256 个字符）");
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("代理地址不能包含空白或控制字符");
+    }
+    if trimmed.contains('@') {
+        return Err("代理地址暂不支持内嵌账号密码");
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("socks5://"))
+        .or_else(|| trimmed.strip_prefix("socks5h://"))
+        .ok_or("代理地址需以 http://、https://、socks5:// 或 socks5h:// 开头")?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() {
+        return Err("代理地址缺少主机名");
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// 规范化自定义目录列表（去除首尾空白、过滤非法控制字符并按原顺序去重）。
+pub fn normalize_custom_dirs(dirs: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.contains('\r')
+            || trimmed.contains('\n')
+        {
+            continue;
+        }
+        let already = out.iter().any(|existing: &String| {
+            if cfg!(windows) {
+                existing.eq_ignore_ascii_case(trimmed)
+            } else {
+                existing == trimmed
+            }
+        });
+        if !already {
+            out.push(trimmed.to_owned());
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    out
+}
+
 /// 工作站会话与便携配置共用的用户偏好快照。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferences {
     pub theme: ThemePreset,
     pub backdrop: BackdropStyle,
@@ -222,6 +305,8 @@ pub struct Preferences {
     pub toast_placement: ToastPlacement,
     pub auto_check_updates: bool,
     pub auto_download_updates: bool,
+    /// 按插件 ID 索引的独立插件配置（仅保存非默认项）。
+    pub plugins: BTreeMap<String, PluginSettings>,
 }
 
 impl Default for Preferences {
@@ -233,11 +318,37 @@ impl Default for Preferences {
             toast_placement: ToastPlacement::default(),
             auto_check_updates: true,
             auto_download_updates: false,
+            plugins: BTreeMap::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl Preferences {
+    /// 读取指定插件的配置；未单独配置时返回默认值。
+    pub fn plugin_settings(&self, plugin_id: &str) -> PluginSettings {
+        self.plugins.get(plugin_id).cloned().unwrap_or_default()
+    }
+
+    /// 判断指定插件当前是否处于启用状态。
+    pub fn is_plugin_enabled(&self, plugin_id: &str) -> bool {
+        self.plugins.get(plugin_id).is_none_or(|cfg| cfg.enabled)
+    }
+
+    /// 规范化并写入单个插件配置；若与默认状态一致则移除冗余条目。
+    pub fn set_plugin_settings(&mut self, plugin_id: &str, mut settings: PluginSettings) {
+        settings.custom_dirs = normalize_custom_dirs(settings.custom_dirs);
+        settings.proxy = settings
+            .proxy
+            .and_then(|p| validate_proxy_url(&p).ok().flatten());
+        if settings == PluginSettings::default() {
+            self.plugins.remove(plugin_id);
+        } else {
+            self.plugins.insert(plugin_id.to_owned(), settings);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
     Load,
     Save(Preferences),
@@ -250,7 +361,7 @@ pub enum Job {
     SavePackageSnapshot(u64),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Command {
     Open(Page),
     Run(Job),
@@ -425,8 +536,8 @@ pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>
             while let Ok(item) = jobs.recv_blocking() {
                 let id = item.id;
                 let job = item.job;
-                let _ = output.send_blocking(Event::Started(id, job));
-                match job {
+                let _ = output.send_blocking(Event::Started(id, job.clone()));
+                match job.clone() {
                     Job::LoadViewSchema(generation) => {
                         let raw_json = storage.load_view_schema("packages");
                         let at = SystemTime::now();
@@ -475,17 +586,17 @@ pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>
                         });
                     }
                     Job::Load | Job::Save(_) | Job::Check => {
-                        let result = match job {
+                        let result = match job.clone() {
                             Job::Load => storage.load(),
-                            Job::Save(p) => storage.save(p).map(|_| p),
-                            Job::Check => storage.check().map(|_| current),
+                            Job::Save(p) => storage.save(p.clone()).map(|_| p),
+                            Job::Check => storage.check().map(|_| current.clone()),
                             _ => unreachable!(),
                         };
                         if let Ok(p) = result.as_ref() {
-                            current = *p;
+                            current = p.clone();
                         }
                         let at = SystemTime::now();
-                        let logged = storage.record(at, job, result.is_ok()).is_ok();
+                        let logged = storage.record(at, job.clone(), result.is_ok()).is_ok();
                         let _ = output.send_blocking(Event::Finished {
                             id,
                             job,
@@ -507,6 +618,7 @@ pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>
     for page in [
         Page::Overview,
         Page::Packages,
+        Page::Plugins,
         Page::Tasks,
         Page::Logs,
         Page::Settings,
@@ -536,8 +648,8 @@ mod tests {
             next: 1,
         };
         let check = Command::Run(Job::Check);
-        assert_eq!(commands.dispatch(check), Ok(Receipt::Queued(1)));
-        assert_eq!(commands.dispatch(check), Err(Rejected::Busy));
+        assert_eq!(commands.dispatch(check.clone()), Ok(Receipt::Queued(1)));
+        assert_eq!(commands.dispatch(check.clone()), Err(Rejected::Busy));
         jobs.try_recv().unwrap();
         assert_eq!(commands.dispatch(check), Ok(Receipt::Queued(2)));
     }
@@ -545,7 +657,7 @@ mod tests {
     struct Memory(Preferences);
     impl Storage for Memory {
         fn load(&mut self) -> io::Result<Preferences> {
-            Ok(self.0)
+            Ok(self.0.clone())
         }
         fn save(&mut self, p: Preferences) -> io::Result<()> {
             self.0 = p;
@@ -589,8 +701,9 @@ mod tests {
             toast_placement: ToastPlacement::BottomRight,
             auto_check_updates: false,
             auto_download_updates: true,
+            plugins: BTreeMap::new(),
         };
-        for (index, job) in [Job::Save(p), Job::Check, Job::Load]
+        for (index, job) in [Job::Save(p.clone()), Job::Check, Job::Load]
             .into_iter()
             .enumerate()
         {
@@ -644,7 +757,50 @@ mod tests {
                 toast_placement: ToastPlacement::TopRight,
                 auto_check_updates: true,
                 auto_download_updates: false,
+                plugins: BTreeMap::new(),
             }
         );
+    }
+
+    #[test]
+    fn validates_proxy_urls_and_normalizes_plugin_settings() {
+        assert_eq!(validate_proxy_url(""), Ok(None));
+        assert_eq!(validate_proxy_url("   "), Ok(None));
+        assert_eq!(
+            validate_proxy_url("http://127.0.0.1:7890"),
+            Ok(Some("http://127.0.0.1:7890".to_owned()))
+        );
+        assert_eq!(
+            validate_proxy_url("socks5h://127.0.0.1:1080"),
+            Ok(Some("socks5h://127.0.0.1:1080".to_owned()))
+        );
+        assert!(validate_proxy_url("http://user:pass@127.0.0.1:7890").is_err());
+        assert!(validate_proxy_url("ftp://127.0.0.1:21").is_err());
+        assert!(validate_proxy_url("http://").is_err());
+        assert!(validate_proxy_url("http://127.0.0.1:7890 bad").is_err());
+
+        let mut prefs = Preferences::default();
+        prefs.set_plugin_settings(
+            "nexora.provider-npm",
+            PluginSettings {
+                enabled: true,
+                proxy: None,
+                custom_dirs: vec!["  ".to_owned()],
+            },
+        );
+        assert!(prefs.plugins.is_empty(), "默认配置不应写入冗余条目");
+        prefs.set_plugin_settings(
+            "nexora.provider-npm",
+            PluginSettings {
+                enabled: false,
+                proxy: Some("http://127.0.0.1:7890".to_owned()),
+                custom_dirs: vec![" D:\\node ".to_owned(), "d:\\node".to_owned()],
+            },
+        );
+        assert!(!prefs.is_plugin_enabled("nexora.provider-npm"));
+        let saved = prefs.plugin_settings("nexora.provider-npm");
+        if cfg!(windows) {
+            assert_eq!(saved.custom_dirs, vec!["D:\\node"]);
+        }
     }
 }

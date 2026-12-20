@@ -298,3 +298,82 @@ async fn enforces_semver_and_cycle_detection_across_plugins() {
 
     host.shutdown_all(Duration::from_secs(2)).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabled_plugin_stops_session_rejects_calls_and_reenables_cleanly() {
+    let mut registry = PluginRegistry::new();
+    registry
+        .register(TrustedPackagesModule::manifest())
+        .unwrap();
+    registry
+        .register(TrustedRuntimeStubModule::manifest())
+        .unwrap();
+
+    let builtin = BuiltinRuntime::new();
+    builtin.register_handler(
+        TrustedPackagesModule::PLUGIN_ID,
+        Arc::new(TrustedPackagesModule),
+    );
+    builtin.register_handler(
+        TrustedRuntimeStubModule::PLUGIN_ID,
+        Arc::new(TrustedRuntimeStubModule),
+    );
+    let host = PluginHost::new(registry, Some(Arc::new(builtin)), None);
+
+    // 首次调用按需激活。
+    let ok = host
+        .invoke_service("packages.list", "^1.0", json!({}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(ok["rows"].as_array().unwrap().len(), 2);
+
+    // 禁用后立即停用会话并拒绝后续调用。
+    host.set_plugin_enabled(
+        TrustedPackagesModule::PLUGIN_ID,
+        false,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let disabled_snap = host
+        .plugin_snapshots()
+        .into_iter()
+        .find(|s| s.plugin_id == TrustedPackagesModule::PLUGIN_ID)
+        .unwrap();
+    assert!(!disabled_snap.enabled);
+    assert_eq!(disabled_snap.state, PluginLifecycleState::Disabled);
+    assert!(disabled_snap.active_session_id.is_none());
+
+    let denied = host
+        .invoke_service("packages.list", "^1.0", json!({}), Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        denied,
+        HostError::Rpc(ref e) if e.error_code() == ErrorCode::ServiceUnavailable
+    ));
+
+    // 重新启用后恢复待命并可再次激活。
+    host.set_plugin_enabled(
+        TrustedPackagesModule::PLUGIN_ID,
+        true,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let reenabled_snap = host
+        .plugin_snapshots()
+        .into_iter()
+        .find(|s| s.plugin_id == TrustedPackagesModule::PLUGIN_ID)
+        .unwrap();
+    assert!(reenabled_snap.enabled);
+    assert_eq!(reenabled_snap.state, PluginLifecycleState::Standby);
+
+    let ok_again = host
+        .invoke_service("packages.list", "^1.0", json!({}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(ok_again["rows"].as_array().unwrap().len(), 2);
+
+    host.shutdown_all(Duration::from_secs(2)).await;
+}

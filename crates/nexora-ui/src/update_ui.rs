@@ -268,7 +268,7 @@ impl Workstation {
             let Some(entity) = view.upgrade() else {
                 return dialog;
             };
-            let prefs = entity.read(cx).prefs;
+            let prefs = entity.read(cx).prefs.clone();
             let en = prefs.english;
             let status = updates.snapshot();
             let Some(info) = status.info().cloned() else {
@@ -423,14 +423,11 @@ impl Workstation {
                                     move |checked, w, cx| {
                                         let enabled = *checked;
                                         let _ = view_auto.update(cx, |this, cx| {
-                                            this.change(
-                                                Preferences {
-                                                    auto_download_updates: enabled,
-                                                    ..this.prefs
-                                                },
-                                                w,
-                                                cx,
-                                            );
+                                            let next = Preferences {
+                                                auto_download_updates: enabled,
+                                                ..this.prefs.clone()
+                                            };
+                                            this.change(next, w, cx);
                                             if enabled
                                                 && let Release::Available(ref avail) = this.release
                                                 && avail.can_auto_install()

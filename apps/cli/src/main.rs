@@ -287,6 +287,7 @@ fn state_label(state: &PluginLifecycleState) -> &'static str {
         PluginLifecycleState::Active => "active",
         PluginLifecycleState::Deactivating => "deactivating",
         PluginLifecycleState::Stopped => "stopped",
+        PluginLifecycleState::Disabled => "disabled",
         PluginLifecycleState::Failed(_) => "failed",
     }
 }

@@ -49,10 +49,27 @@ pub(super) enum PackageProviderId {
 }
 
 impl PackageProviderId {
+    pub(super) const ALL: [Self; 2] = [Self::Npm, Self::Pnpm];
+
     pub(super) const fn id(self) -> &'static str {
         match self {
             Self::Npm => nexora_core::PACKAGE_PROVIDER_NPM,
             Self::Pnpm => nexora_core::PACKAGE_PROVIDER_PNPM,
+        }
+    }
+
+    pub(super) const fn plugin_id(self) -> &'static str {
+        match self {
+            Self::Npm => "nexora.provider-npm",
+            Self::Pnpm => "nexora.provider-pnpm",
+        }
+    }
+
+    pub(super) fn from_plugin_id(plugin_id: &str) -> Option<Self> {
+        match plugin_id {
+            "nexora.provider-npm" => Some(Self::Npm),
+            "nexora.provider-pnpm" => Some(Self::Pnpm),
+            _ => None,
         }
     }
 
@@ -66,20 +83,6 @@ impl PackageProviderId {
     pub(super) fn from_source(source: &str) -> Self {
         match source {
             nexora_core::PACKAGE_PROVIDER_PNPM => Self::Pnpm,
-            _ => Self::Npm,
-        }
-    }
-
-    pub(super) const fn index(self) -> usize {
-        match self {
-            Self::Npm => 0,
-            Self::Pnpm => 1,
-        }
-    }
-
-    pub(super) const fn from_index(ix: usize) -> Self {
-        match ix {
-            1 => Self::Pnpm,
             _ => Self::Npm,
         }
     }
@@ -758,12 +761,13 @@ impl TableDelegate for DynamicTableDelegate {
         let t = cx.theme();
         let en = self.english;
         let view = self.view.clone();
-        let (icon, message, show_clear) = if self.querying {
-            (Glyph::Package, copy::pkg_scanning_empty(en), false)
+        let view_dir = self.view.clone();
+        let (icon, message, show_clear, show_pick_dir) = if self.querying {
+            (Glyph::Package, copy::pkg_scanning_empty(en), false, false)
         } else if self.has_active_filters {
-            (Glyph::SearchX, copy::pkg_empty_filtered(en), true)
+            (Glyph::SearchX, copy::pkg_empty_filtered(en), true, false)
         } else {
-            (Glyph::PackageX, copy::pkg_empty_none(en), false)
+            (Glyph::PackageX, copy::pkg_empty_none(en), false, true)
         };
         v_flex()
             .size_full()
@@ -797,6 +801,23 @@ impl TableDelegate for DynamicTableDelegate {
                             if let Some(ref view) = view {
                                 let _ = view.update(cx, |this, cx| {
                                     this.clear_package_filters(w, cx);
+                                });
+                            }
+                        }),
+                )
+            })
+            .when(show_pick_dir, |col| {
+                col.child(
+                    Button::new("pkg-empty-pick-dir")
+                        .outline()
+                        .small()
+                        .icon(Icon::new(Glyph::FolderPlus).small())
+                        .label(copy::plugin_browse_dir_btn(en))
+                        .on_click(move |_, w, cx| {
+                            if let Some(ref view) = view_dir {
+                                let _ = view.update(cx, |this, cx| {
+                                    let pid = this.packages.active_provider.plugin_id().to_owned();
+                                    this.browse_and_add_plugin_dir(pid, w, cx);
                                 });
                             }
                         }),
@@ -2003,12 +2024,132 @@ impl Workstation {
         let t = cx.theme();
         let en = self.prefs.english;
         let state = &self.packages;
-        let active = state.active();
 
         let title = match &state.page {
             Ok(schema) => schema.title.clone(),
             Err(_) => copy::page_title(nexora_core::Page::Packages, en).to_owned(),
         };
+
+        if !self.prefs.is_plugin_enabled("nexora.package-manager") {
+            return v_flex().flex_1().min_h_0().gap_3().child(
+                kit::surface_card(cx)
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p_8()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size_11()
+                            .rounded_full()
+                            .bg(t.secondary.opacity(0.75))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(Glyph::Power).text_color(t.muted_foreground)),
+                    )
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(copy::pkg_manager_disabled_title(en)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(t.muted_foreground)
+                            .child(copy::pkg_manager_disabled_desc(en)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .mt_1()
+                            .child(
+                                Button::new("pkg-manager-enable-now")
+                                    .primary()
+                                    .small()
+                                    .icon(Icon::new(Glyph::Power).small())
+                                    .label(copy::pkg_manager_enable_btn(en))
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.toggle_plugin_enabled(
+                                            "nexora.package-manager".to_owned(),
+                                            true,
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("pkg-manager-goto-plugins")
+                                    .outline()
+                                    .small()
+                                    .label(copy::pkg_goto_plugins_btn(en))
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.send(Command::Open(nexora_core::Page::Plugins), w, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        let enabled_providers: Vec<PackageProviderId> = PackageProviderId::ALL
+            .into_iter()
+            .filter(|p| self.prefs.is_plugin_enabled(p.plugin_id()))
+            .collect();
+        if enabled_providers.is_empty() {
+            return v_flex().flex_1().min_h_0().gap_3().child(
+                kit::surface_card(cx)
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p_8()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size_11()
+                            .rounded_full()
+                            .bg(t.secondary.opacity(0.75))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(Glyph::PackageX).text_color(t.muted_foreground)),
+                    )
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(copy::pkg_all_providers_disabled_title(en)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(t.muted_foreground)
+                            .child(copy::pkg_all_providers_disabled_desc(en)),
+                    )
+                    .child(
+                        Button::new("pkg-providers-goto-plugins")
+                            .primary()
+                            .small()
+                            .label(copy::pkg_goto_plugins_btn(en))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.send(Command::Open(nexora_core::Page::Plugins), w, cx);
+                            })),
+                    ),
+            );
+        }
+
+        let effective_provider = if enabled_providers.contains(&state.active_provider) {
+            state.active_provider
+        } else {
+            enabled_providers[0]
+        };
+        let active = state.provider(effective_provider);
+        let selected_tab_ix = enabled_providers
+            .iter()
+            .position(|&p| p == effective_provider)
+            .unwrap_or(0);
+        let tabs_for_click = enabled_providers.clone();
+
         let (origin_label, origin_tone) = match &active.origin {
             DataOrigin::SampleFallback => (copy::data_origin_sample(en), kit::Tone::Info),
             DataOrigin::CachedSnapshot { .. } => (copy::data_origin_cached(en), kit::Tone::Warning),
@@ -2020,8 +2161,6 @@ impl Workstation {
             } => (copy::data_origin_live_saved(en), kit::Tone::Success),
         };
 
-        let total_npm_pkgs = state.npm.total_packages();
-        let total_pnpm_pkgs = state.pnpm.total_packages();
         let active_shimmer = if active.mutating {
             Some(copy::pkg_mutating_busy(en))
         } else if active.checking_outdated {
@@ -2032,7 +2171,7 @@ impl Workstation {
             None
         };
 
-        // 第 1 行（固定单行高度，禁止换行）：标题 + 并列提供者 TabBar（npm | pnpm）+ 扫光运行态 + 快照状态。
+        // 第 1 行（固定单行高度，禁止换行）：标题 + 已启用的提供者 TabBar + 扫光运行态 + 快照状态。
         let provider_header = h_flex()
             .h(rems(2.25))
             .flex_none()
@@ -2058,12 +2197,17 @@ impl Workstation {
                         TabBar::new("packages-provider-tabs")
                             .segmented()
                             .small()
-                            .selected_index(state.active_provider.index())
-                            .child(copy::pkg_provider_tab("npm", total_npm_pkgs))
-                            .child(copy::pkg_provider_tab("pnpm", total_pnpm_pkgs))
-                            .on_click(cx.listener(|this, ix: &usize, w, cx| {
-                                let target = PackageProviderId::from_index(*ix);
-                                this.switch_packages_provider(target, w, cx);
+                            .selected_index(selected_tab_ix)
+                            .children(enabled_providers.iter().map(|&p| {
+                                copy::pkg_provider_tab(
+                                    p.display_name(),
+                                    state.provider(p).total_packages(),
+                                )
+                            }))
+                            .on_click(cx.listener(move |this, ix: &usize, w, cx| {
+                                if let Some(&target) = tabs_for_click.get(*ix) {
+                                    this.switch_packages_provider(target, w, cx);
+                                }
                             })),
                     ),
             )
@@ -2542,6 +2686,7 @@ impl Workstation {
             None => active.installations.clone(),
         };
         let view_for_popover = cx.weak_entity();
+        let view_for_add_dir = cx.weak_entity();
         kit::apply_elevated_surface(
             Popover::new("pkg-paths-popover")
                 .anchor(Anchor::TopRight)
@@ -2558,6 +2703,7 @@ impl Workstation {
         )
         .content(move |_, _, cx| {
             let t = cx.theme();
+            let view_add = view_for_add_dir.clone();
             v_flex()
                 .w(rems(30.))
                 .max_h(rems(22.))
@@ -2565,14 +2711,37 @@ impl Workstation {
                 .p_3()
                 .gap_3()
                 .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.foreground)
-                        .child(copy::pkg_paths_popover_title_for(
-                            provider.display_name(),
-                            en,
-                        )),
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.foreground)
+                                .child(copy::pkg_paths_popover_title_for(
+                                    provider.display_name(),
+                                    en,
+                                )),
+                        )
+                        .child(
+                            Button::new("popover-add-custom-dir")
+                                .ghost()
+                                .xsmall()
+                                .flex_none()
+                                .icon(Icon::new(Glyph::FolderPlus).xsmall())
+                                .label(copy::plugin_browse_dir_btn(en))
+                                .on_click(move |_, w, cx| {
+                                    let _ = view_add.update(cx, |this, cx| {
+                                        this.browse_and_add_plugin_dir(
+                                            provider.plugin_id().to_owned(),
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
                 )
                 .children(popover_envs.iter().map(|inst| {
                     render_popover_env_card(provider, inst, en, view_for_popover.clone(), cx)
@@ -2602,15 +2771,44 @@ impl Workstation {
             .overflow_hidden();
 
         if active.installations.is_empty() {
-            return bar.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(t.muted_foreground)
-                    .truncate()
-                    .child(copy::pkg_no_installations_for(provider.display_name(), en)),
-            );
+            let pid_browse = provider.plugin_id().to_owned();
+            let pid_settings = provider.plugin_id().to_owned();
+            return bar
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .truncate()
+                        .child(copy::pkg_no_installations_for(provider.display_name(), en)),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new("pkg-env-pick-dir")
+                                .outline()
+                                .xsmall()
+                                .icon(Icon::new(Glyph::FolderPlus).xsmall())
+                                .label(copy::plugin_browse_dir_btn(en))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.browse_and_add_plugin_dir(pid_browse.clone(), w, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("pkg-env-plugin-settings")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(Glyph::Settings).xsmall())
+                                .label(copy::pkg_plugin_settings_btn(en))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.open_plugin_settings(pid_settings.clone(), w, cx);
+                                })),
+                        ),
+                );
         }
 
         let selected_id = active.selected_installation_id.as_deref();

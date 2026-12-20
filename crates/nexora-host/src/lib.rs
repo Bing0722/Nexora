@@ -85,6 +85,7 @@ pub enum PluginLifecycleState {
     Active,
     Deactivating,
     Stopped,
+    Disabled,
     Failed(String),
 }
 
@@ -95,6 +96,14 @@ pub struct PluginSnapshot {
     pub plugin_id: String,
     /// 可读名称。
     pub name: String,
+    /// 插件版本号。
+    pub version: String,
+    /// 插件类型（业务插件 / 提供者）。
+    pub kind: nexora_core::PluginKind,
+    /// 当前是否处于启用状态。
+    pub enabled: bool,
+    /// 贡献的服务 ID 列表。
+    pub services: Vec<String>,
     /// 当前生命周期状态。
     pub state: PluginLifecycleState,
     /// 累计成功激活次数。
@@ -170,6 +179,7 @@ type StartReceiver = watch::Receiver<Option<Result<Arc<ActiveSession>, HostError
 
 struct PluginSlot {
     state: PluginLifecycleState,
+    disabled: bool,
     activation_count: u64,
     active: Option<Arc<ActiveSession>>,
     starting: Option<StartReceiver>,
@@ -179,6 +189,7 @@ impl Default for PluginSlot {
     fn default() -> Self {
         Self {
             state: PluginLifecycleState::Standby,
+            disabled: false,
             activation_count: 0,
             active: None,
             starting: None,
@@ -236,6 +247,10 @@ impl PluginHost {
                 PluginSnapshot {
                     plugin_id: manifest.id.clone(),
                     name: manifest.name.clone(),
+                    version: manifest.version.clone(),
+                    kind: manifest.kind,
+                    enabled: slot.map(|s| !s.disabled).unwrap_or(true),
+                    services: manifest.services.iter().map(|s| s.id.clone()).collect(),
                     state: slot
                         .map(|s| s.state.clone())
                         .unwrap_or(PluginLifecycleState::Standby),
@@ -356,6 +371,86 @@ impl PluginHost {
             .map_err(|err| HostError::Rpc(RpcError::invalid_params(err.to_string(), None)))?;
             session.call(METHOD_SERVICE_INVOKE, params, rem).await
         })
+    }
+
+    /// 启用或禁用单个插件；禁用时立即停止接收新调用并回收活跃会话。
+    pub async fn set_plugin_enabled(
+        &self,
+        plugin_id: &str,
+        enabled: bool,
+        grace: Duration,
+    ) -> Result<(), HostError> {
+        if self.inner.registry.manifest(plugin_id).is_none() {
+            return Err(HostError::NotFound(format!("插件 \"{plugin_id}\"")));
+        }
+
+        if enabled {
+            if let Ok(mut slots) = self.inner.slots.lock()
+                && let Some(slot) = slots.get_mut(plugin_id)
+            {
+                slot.disabled = false;
+                if matches!(slot.state, PluginLifecycleState::Disabled) {
+                    slot.state = PluginLifecycleState::Standby;
+                }
+            }
+            return Ok(());
+        }
+
+        let (active, starting) = {
+            let mut slots = self
+                .inner
+                .slots
+                .lock()
+                .map_err(|_| HostError::Rpc(RpcError::internal("宿主状态锁已损坏")))?;
+            let slot = slots
+                .get_mut(plugin_id)
+                .ok_or_else(|| HostError::NotFound(format!("插件 \"{plugin_id}\"")))?;
+            slot.disabled = true;
+            slot.state = PluginLifecycleState::Deactivating;
+            (slot.active.take(), slot.starting.take())
+        };
+
+        if let Some(session) = active {
+            let _ = session
+                .call(
+                    METHOD_PLUGIN_DEACTIVATE,
+                    serde_json::to_value(DeactivateParams::default()).unwrap_or(Value::Null),
+                    grace,
+                )
+                .await;
+            let _ = session
+                .call(
+                    METHOD_PLUGIN_SHUTDOWN,
+                    serde_json::to_value(EmptyObject {}).unwrap_or(Value::Null),
+                    grace,
+                )
+                .await;
+            session.shutdown(grace).await;
+        }
+        if let Some(mut rx) = starting
+            && let Ok(Ok(late_session)) = tokio::time::timeout(grace, async {
+                loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res;
+                    }
+                    if rx.changed().await.is_err() {
+                        return Err(HostError::ShuttingDown);
+                    }
+                }
+            })
+            .await
+        {
+            late_session.shutdown(grace).await;
+        }
+
+        if let Ok(mut slots) = self.inner.slots.lock()
+            && let Some(slot) = slots.get_mut(plugin_id)
+        {
+            slot.state = PluginLifecycleState::Disabled;
+            slot.active = None;
+            slot.starting = None;
+        }
+        Ok(())
     }
 
     /// 停用并回收单个插件会话。
@@ -527,6 +622,11 @@ impl PluginHost {
                 .map_err(|_| HostError::Rpc(RpcError::internal("宿主状态锁已损坏")))?;
             let slot = slots.entry(plugin_id.to_owned()).or_default();
 
+            if slot.disabled {
+                return Err(HostError::Rpc(RpcError::service_unavailable(format!(
+                    "插件 \"{plugin_id}\" 已禁用"
+                ))));
+            }
             if let Some(active) = slot.active.clone() {
                 return Ok(active);
             }
@@ -551,9 +651,14 @@ impl PluginHost {
                     let final_result = match result {
                         Ok(session_wrap) => {
                             let late_shutdown = if let Ok(mut slots) = host.inner.slots.lock() {
-                                if host.inner.shutting_down.load(Ordering::Acquire) {
+                                let disabled = slots.get(&target_id).is_some_and(|s| s.disabled);
+                                if host.inner.shutting_down.load(Ordering::Acquire) || disabled {
                                     if let Some(slot) = slots.get_mut(&target_id) {
-                                        slot.state = PluginLifecycleState::Stopped;
+                                        slot.state = if disabled {
+                                            PluginLifecycleState::Disabled
+                                        } else {
+                                            PluginLifecycleState::Stopped
+                                        };
                                         slot.active = None;
                                         slot.starting = None;
                                     }

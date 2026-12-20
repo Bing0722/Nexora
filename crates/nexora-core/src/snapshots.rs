@@ -298,9 +298,38 @@ pub struct PackageQueryResult {
     pub payload: Result<PackageSnapshot, PackageQueryError>,
 }
 
+/// 面向 UI 的插件运行状态与配置能力摘要。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginRuntimeInfo {
+    /// 插件稳定标识。
+    pub plugin_id: String,
+    /// 可读名称。
+    pub name: String,
+    /// 插件版本。
+    pub version: String,
+    /// 插件分类（业务插件 / 提供者）。
+    pub kind: crate::PluginKind,
+    /// 用户配置的启用状态。
+    pub enabled: bool,
+    /// 生命周期状态键（`"standby"` / `"starting"` / `"active"` / `"deactivating"` / `"stopped"` / `"disabled"` / `"failed"`）。
+    pub state_label: String,
+    /// 启动或运行失败时的脱敏原因说明。
+    pub failure_detail: Option<String>,
+    /// 累计成功激活次数。
+    pub activation_count: u64,
+    /// 贡献的服务标识列表。
+    pub services: Vec<String>,
+    /// 是否支持独立网络代理配置。
+    pub supports_proxy: bool,
+    /// 是否支持用户自定义搜索目录。
+    pub supports_custom_dirs: bool,
+}
+
 /// 后台宿主发往 UI 的统一软件包事件。
 #[derive(Clone, Debug)]
 pub enum PackageHostEvent {
+    /// 插件列表或生命周期状态已更新。
+    PluginsUpdated(Vec<PluginRuntimeInfo>),
     /// 全量列表刷新完成。
     Refreshed(PackageQueryResult),
     /// 可升级版本检查完成。
@@ -377,9 +406,24 @@ pub trait PackageQueryExecutor: Send + Sync + 'static {
 
     /// 通知底层宿主停止受理并回收子进程（必须可在请求进行中并发调用）。
     fn shutdown(&self, grace: Duration);
+
+    /// 返回当前已登记插件的运行状态与能力快照。
+    fn list_plugins(&self) -> Vec<PluginRuntimeInfo> {
+        Vec::new()
+    }
+
+    /// 将最新插件配置（启停状态、代理与自定义目录）同步到底层宿主与提供者。
+    fn apply_plugin_configs(
+        &self,
+        _configs: &std::collections::BTreeMap<String, crate::PluginSettings>,
+    ) -> Vec<PluginRuntimeInfo> {
+        self.list_plugins()
+    }
 }
 
 enum HostRequest {
+    ListPlugins,
+    ApplyPluginConfigs(std::collections::BTreeMap<String, crate::PluginSettings>),
     Refresh {
         provider: String,
         generation: u64,
@@ -409,6 +453,19 @@ pub struct PackagesHost {
 }
 
 impl PackagesHost {
+    /// 请求刷新当前全部已登记插件的运行状态快照。
+    pub fn request_list_plugins(&self) -> Result<(), PackageQueryError> {
+        self.send(HostRequest::ListPlugins)
+    }
+
+    /// 推送最新插件配置到底层宿主与各提供者并回传更新后的状态列表。
+    pub fn apply_plugin_configs(
+        &self,
+        configs: std::collections::BTreeMap<String, crate::PluginSettings>,
+    ) -> Result<(), PackageQueryError> {
+        self.send(HostRequest::ApplyPluginConfigs(configs))
+    }
+
     /// 非阻塞提交一次按代次标记的软件包刷新请求。
     pub fn request_refresh(
         &self,
@@ -572,6 +629,12 @@ pub fn start_packages_host(
                     break;
                 }
                 let event = match req {
+                    HostRequest::ListPlugins => {
+                        PackageHostEvent::PluginsUpdated(worker_exec.list_plugins())
+                    }
+                    HostRequest::ApplyPluginConfigs(configs) => {
+                        PackageHostEvent::PluginsUpdated(worker_exec.apply_plugin_configs(&configs))
+                    }
                     HostRequest::Refresh {
                         provider,
                         generation,

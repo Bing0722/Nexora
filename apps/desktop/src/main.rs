@@ -5,10 +5,10 @@ mod single_instance;
 use nexora_core::{
     CommandContribution, DEFAULT_PACKAGES_SCOPE, NpmInstallation, PackageMutationKind,
     PackageMutationRequest, PackageOutdatedEntry, PackageQueryError, PackageQueryExecutor,
-    PackageSnapshot, PluginKind, PluginManifest, PluginRegistry, RuntimeKind, ServiceContribution,
-    ViewContribution,
+    PackageSnapshot, PluginKind, PluginManifest, PluginRegistry, PluginRuntimeInfo, PluginSettings,
+    RuntimeKind, ServiceContribution, ViewContribution,
 };
-use nexora_host::{HostError, PluginHost};
+use nexora_host::{HostError, PluginHost, PluginLifecycleState};
 use nexora_plugin_environment::{EnvironmentManagerPlugin, PLUGIN_ID as ENV_PLUGIN_ID};
 use nexora_plugin_packages::{
     COMMAND_PACKAGES_REFRESH, PLUGIN_ID as PACKAGES_PLUGIN_ID, PackageManagerPlugin,
@@ -22,6 +22,7 @@ use nexora_provider_pnpm::{PLUGIN_ID as PNPM_PLUGIN_ID, PnpmProviderPlugin};
 use nexora_runtime_builtin::BuiltinRuntime;
 use nexora_runtime_process::ProcessRuntime;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,6 +32,8 @@ use tokio::runtime::{Builder, Handle, Runtime};
 struct DesktopPackagesExecutor {
     host: PluginHost,
     handle: Handle,
+    npm_plugin: Arc<NpmProviderPlugin>,
+    pnpm_plugin: Arc<PnpmProviderPlugin>,
     runtime: Mutex<Option<Runtime>>,
 }
 
@@ -145,7 +148,8 @@ impl DesktopPackagesExecutor {
                 ],
             })
             .map_err(|err| io::Error::other(err.to_string()))?;
-        builtin.register_handler(NPM_PLUGIN_ID, Arc::new(NpmProviderPlugin::system()));
+        let npm_plugin = Arc::new(NpmProviderPlugin::system());
+        builtin.register_handler(NPM_PLUGIN_ID, Arc::clone(&npm_plugin) as _);
 
         registry
             .register(PluginManifest {
@@ -187,7 +191,8 @@ impl DesktopPackagesExecutor {
                 ],
             })
             .map_err(|err| io::Error::other(err.to_string()))?;
-        builtin.register_handler(PNPM_PLUGIN_ID, Arc::new(PnpmProviderPlugin::system()));
+        let pnpm_plugin = Arc::new(PnpmProviderPlugin::system());
+        builtin.register_handler(PNPM_PLUGIN_ID, Arc::clone(&pnpm_plugin) as _);
 
         registry
             .register(PluginManifest {
@@ -239,6 +244,8 @@ impl DesktopPackagesExecutor {
         Ok(Self {
             host,
             handle,
+            npm_plugin,
+            pnpm_plugin,
             runtime: Mutex::new(Some(runtime)),
         })
     }
@@ -383,6 +390,65 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("ok")
             .to_owned())
+    }
+
+    fn list_plugins(&self) -> Vec<PluginRuntimeInfo> {
+        self.host
+            .plugin_snapshots()
+            .into_iter()
+            .map(|snap| {
+                let (state_label, failure_detail) = match snap.state {
+                    PluginLifecycleState::Standby => ("standby", None),
+                    PluginLifecycleState::Starting => ("starting", None),
+                    PluginLifecycleState::Active => ("active", None),
+                    PluginLifecycleState::Deactivating => ("deactivating", None),
+                    PluginLifecycleState::Stopped => ("stopped", None),
+                    PluginLifecycleState::Disabled => ("disabled", None),
+                    PluginLifecycleState::Failed(msg) => ("failed", Some(msg)),
+                };
+                let is_pkg_provider =
+                    snap.plugin_id == NPM_PLUGIN_ID || snap.plugin_id == PNPM_PLUGIN_ID;
+                PluginRuntimeInfo {
+                    plugin_id: snap.plugin_id,
+                    name: snap.name,
+                    version: snap.version,
+                    kind: snap.kind,
+                    enabled: snap.enabled,
+                    state_label: state_label.to_owned(),
+                    failure_detail,
+                    activation_count: snap.activation_count,
+                    services: snap.services,
+                    supports_proxy: is_pkg_provider,
+                    supports_custom_dirs: is_pkg_provider,
+                }
+            })
+            .collect()
+    }
+
+    fn apply_plugin_configs(
+        &self,
+        configs: &BTreeMap<String, PluginSettings>,
+    ) -> Vec<PluginRuntimeInfo> {
+        let npm_cfg = configs.get(NPM_PLUGIN_ID).cloned().unwrap_or_default();
+        self.npm_plugin
+            .update_runtime_config(npm_cfg.proxy, npm_cfg.custom_dirs);
+
+        let pnpm_cfg = configs.get(PNPM_PLUGIN_ID).cloned().unwrap_or_default();
+        self.pnpm_plugin
+            .update_runtime_config(pnpm_cfg.proxy, pnpm_cfg.custom_dirs);
+
+        let snapshots = self.host.plugin_snapshots();
+        for snap in snapshots {
+            let want_enabled = configs.get(&snap.plugin_id).is_none_or(|c| c.enabled);
+            if snap.enabled != want_enabled {
+                let _ = self.handle.block_on(self.host.set_plugin_enabled(
+                    &snap.plugin_id,
+                    want_enabled,
+                    Duration::from_secs(2),
+                ));
+            }
+        }
+        self.list_plugins()
     }
 
     fn shutdown(&self, grace: Duration) {
