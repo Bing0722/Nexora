@@ -9,5 +9,5 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-gpui-kit = "0.13"
+gpui-kit = "1.0.0"
 nexora-ui = { path = "crates/nexora-ui" }
