@@ -1,11 +1,14 @@
 //! 主窗口壳层与工作区页面（概览 / 后台任务 / 运行日志）。
-//! 左侧导航置底的「设置…」通过宿主居中 `Dialog` 打开。
+//! - 顶栏精简为品牌与版本胶囊 + 更新徽标 + 快捷外观浮层；
+//! - 侧栏折叠按钮位于左侧导航栏顶部工作区行，支持平滑伸缩与选中胶囊滑动动画。
 
 use super::{Entry, Workstation, copy, kit, theme};
 use gpui_kit::{
     assets::IconName as Glyph,
+    base::motion::Transition,
     component::{
         ActiveTheme, Disableable, Icon, Sizable, TitleBar, WindowExt,
+        animation::ease_out_cubic,
         button::{Button, ButtonVariants},
         h_flex,
         kbd::Kbd,
@@ -18,6 +21,7 @@ use gpui_kit::{
     *,
 };
 use nexora_core::{BackdropStyle, Command, Job, Page, Preferences, ThemePreset};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum TaskFilter {
@@ -100,11 +104,21 @@ fn page_icon(page: Page) -> Glyph {
     }
 }
 
+fn page_index(page: Page) -> usize {
+    match page {
+        Page::Overview => 0,
+        Page::Tasks => 1,
+        Page::Logs => 2,
+        Page::Settings => 0,
+    }
+}
+
 impl Workstation {
     fn check_button(&self, id: &'static str, compact: bool, cx: &Context<Self>) -> Button {
         let en = self.prefs.english;
-        let busy = self.checking.is_some();
-        let label = if busy {
+        // 仅当任务持续超过延迟门限时才切换至「检查中…」，消除瞬时本地检查的闪屏抖动。
+        let show_busy = self.checking_visible;
+        let label = if show_busy {
             copy::checking(en)
         } else {
             copy::job_label(Job::Check, en)
@@ -113,7 +127,7 @@ impl Workstation {
             .outline()
             .small()
             .icon(Icon::new(Glyph::FolderCheck).small())
-            .disabled(!self.ready || busy)
+            .disabled(!self.ready || self.checking.is_some())
             .accessibility_label(label)
             .on_click(cx.listener(|this, _, w, cx| this.send(Command::Run(Job::Check), w, cx)));
         if compact {
@@ -137,135 +151,136 @@ impl Workstation {
             .position(|&b| b == prefs.backdrop)
             .unwrap_or(0);
 
-        kit::apply_elevated_surface(
-            Popover::new("quick-appearance")
-                .anchor(Anchor::TopRight)
-                .arrow(true)
-                .trigger(
-                    Button::new("quick-appearance-btn")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(Glyph::Palette).small())
-                        .accessibility_label(copy::quick_appearance(en))
-                        .tooltip(copy::quick_appearance(en)),
-                ),
-            cx,
-        )
-        .content(move |_, _, cx| {
-            let t = cx.theme();
-            let view_theme = view.clone();
-            let view_backdrop = view.clone();
-            let view_settings = view.clone();
-            v_flex()
-                .w(rems(23.))
-                .p_3()
-                .gap_3()
-                .text_sm()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(copy::quick_appearance(en)),
+        // 外层拦截 MouseDown 防止 Windows TitleBar 拖拽区吞掉按钮点击。
+        div()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                kit::apply_elevated_surface(
+                    Popover::new("quick-appearance")
+                        .anchor(Anchor::TopRight)
+                        .arrow(true)
+                        .trigger(
+                            Button::new("quick-appearance-btn")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(Glyph::Palette).small())
+                                .accessibility_label(copy::quick_appearance(en))
+                                .tooltip(copy::quick_appearance(en)),
+                        ),
+                    cx,
                 )
-                .child(
+                .content(move |_, _, cx| {
+                    let t = cx.theme();
+                    let view_theme = view.clone();
+                    let view_backdrop = view.clone();
+                    let view_settings = view.clone();
                     v_flex()
-                        .gap_1p5()
+                        .w(rems(23.))
+                        .p_3()
+                        .gap_3()
+                        .text_sm()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(t.muted_foreground)
-                                .child(copy::theme_label(en)),
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(copy::quick_appearance(en)),
                         )
                         .child(
-                            h_flex().flex_wrap().gap_1p5().children(
-                                ThemePreset::ALL
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(ix, preset)| {
-                                        let selected = ix == theme_ix;
-                                        let v = view_theme.clone();
-                                        Button::new(SharedString::from(format!(
-                                            "quick-theme-{}",
-                                            preset.id()
-                                        )))
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.muted_foreground)
+                                        .child(copy::theme_label(en)),
+                                )
+                                .child(
+                                    h_flex().flex_wrap().gap_1p5().children(
+                                        ThemePreset::ALL.into_iter().enumerate().map(
+                                            |(ix, preset)| {
+                                                let selected = ix == theme_ix;
+                                                let v = view_theme.clone();
+                                                Button::new(SharedString::from(format!(
+                                                    "quick-theme-{}",
+                                                    preset.id()
+                                                )))
+                                                .small()
+                                                .when(selected, |b| b.primary())
+                                                .when(!selected, |b| b.outline())
+                                                .label(copy::theme_name(preset, en))
+                                                .on_click(move |_, w, cx| {
+                                                    let _ = v.update(cx, |this, cx| {
+                                                        this.change(
+                                                            Preferences {
+                                                                theme: preset,
+                                                                ..this.prefs
+                                                            },
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                            },
+                                        ),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.muted_foreground)
+                                        .child(copy::backdrop_label(en)),
+                                )
+                                .child(
+                                    TabBar::new("quick-backdrop")
+                                        .segmented()
                                         .small()
-                                        .when(selected, |b| b.primary())
-                                        .when(!selected, |b| b.outline())
-                                        .label(copy::theme_name(preset, en))
-                                        .on_click(
-                                            move |_, w, cx| {
-                                                let _ = v.update(cx, |this, cx| {
+                                        .selected_index(backdrop_ix)
+                                        .children(
+                                            BackdropStyle::ALL
+                                                .into_iter()
+                                                .map(|b| copy::backdrop_name(b, en)),
+                                        )
+                                        .on_click(move |ix: &usize, w, cx| {
+                                            if let Some(&backdrop) = BackdropStyle::ALL.get(*ix) {
+                                                let _ = view_backdrop.update(cx, |this, cx| {
                                                     this.change(
                                                         Preferences {
-                                                            theme: preset,
+                                                            backdrop,
                                                             ..this.prefs
                                                         },
                                                         w,
                                                         cx,
                                                     );
                                                 });
-                                            },
-                                        )
-                                    }),
-                            ),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(t.muted_foreground)
-                                .child(copy::backdrop_label(en)),
+                                            }
+                                        }),
+                                ),
                         )
                         .child(
-                            TabBar::new("quick-backdrop")
-                                .segmented()
-                                .small()
-                                .selected_index(backdrop_ix)
-                                .children(
-                                    BackdropStyle::ALL
-                                        .into_iter()
-                                        .map(|b| copy::backdrop_name(b, en)),
-                                )
-                                .on_click(move |ix: &usize, w, cx| {
-                                    if let Some(&backdrop) = BackdropStyle::ALL.get(*ix) {
-                                        let _ = view_backdrop.update(cx, |this, cx| {
-                                            this.change(
-                                                Preferences {
-                                                    backdrop,
-                                                    ..this.prefs
-                                                },
-                                                w,
-                                                cx,
-                                            );
+                            div().pt_2().border_t_1().border_color(t.border).child(
+                                Button::new("quick-open-settings")
+                                    .ghost()
+                                    .small()
+                                    .w_full()
+                                    .icon(Icon::new(Glyph::SlidersHorizontal).xsmall())
+                                    .label(copy::open_full_settings(en))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = view_settings.update(cx, |this, cx| {
+                                            this.send(Command::Open(Page::Settings), w, cx);
                                         });
-                                    }
-                                }),
-                        ),
-                )
-                .child(
-                    div().pt_2().border_t_1().border_color(t.border).child(
-                        Button::new("quick-open-settings")
-                            .ghost()
-                            .small()
-                            .w_full()
-                            .icon(Icon::new(Glyph::SlidersHorizontal).xsmall())
-                            .label(copy::open_full_settings(en))
-                            .on_click(move |_, w, cx| {
-                                let _ = view_settings.update(cx, |this, cx| {
-                                    this.send(Command::Open(Page::Settings), w, cx);
-                                });
-                            }),
-                    ),
-                )
-        })
+                                    }),
+                            ),
+                        )
+                }),
+            )
     }
 
     fn render_title_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         let en = self.prefs.english;
-        let collapsed = self.sidebar_collapsed;
 
         TitleBar::new().h_10().child(
             h_flex()
@@ -288,32 +303,14 @@ impl Workstation {
                                 .child("Nexora"),
                         )
                         .child(
-                            Button::new("sidebar-toggle")
-                                .ghost()
-                                .small()
-                                .icon(
-                                    Icon::new(if collapsed {
-                                        Glyph::PanelLeftOpen
-                                    } else {
-                                        Glyph::PanelLeftClose
-                                    })
-                                    .small(),
-                                )
-                                .accessibility_label(copy::toggle_sidebar(en, collapsed))
-                                .tooltip(copy::toggle_sidebar(en, collapsed))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sidebar_collapsed = !this.sidebar_collapsed;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().text_xs().text_color(t.muted_foreground).child("/"))
-                        .child(
                             div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(t.muted.opacity(0.65))
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.secondary_foreground)
-                                .truncate()
-                                .child(copy::page_title(self.page, en)),
+                                .text_color(t.muted_foreground)
+                                .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                         ),
                 )
                 .child(
@@ -321,8 +318,12 @@ impl Workstation {
                         .flex_none()
                         .gap_2()
                         .items_center()
-                        .when(self.active.is_some(), |row| {
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(self.checking_visible, |row| {
                             row.child(kit::ShimmerHint::new(copy::running(en)))
+                        })
+                        .when_some(self.render_title_update_badge(cx), |row, badge| {
+                            row.child(badge)
                         })
                         .child(self.quick_appearance_popover(cx)),
                 ),
@@ -333,6 +334,7 @@ impl Workstation {
         &self,
         page: Page,
         selected: bool,
+        show_labels: bool,
         badge: Option<String>,
         alert_dot: bool,
         cx: &Context<Self>,
@@ -340,23 +342,23 @@ impl Workstation {
         let t = cx.theme();
         let en = self.prefs.english;
         let label = copy::page_title(page, en);
-        let collapsed = self.sidebar_collapsed;
+        let is_settings = page == Page::Settings;
 
         let mut btn = Button::new(SharedString::from(format!("nav-{}", page.id())))
             .ghost()
             .h_9()
             .w_full()
             .accessibility_label(label)
-            .when(selected, |b| {
+            .when(is_settings && selected, |b| {
                 b.bg(t.sidebar_accent).text_color(t.foreground)
             })
-            .when(collapsed, |b| b.tooltip(label).px_0())
-            .when(!collapsed, |b| b.px_2p5())
+            .when(!show_labels, |b| b.tooltip(label).px_0())
+            .when(show_labels, |b| b.px_2p5())
             .on_click(cx.listener(move |this, _, w, cx| {
                 this.send(Command::Open(page), w, cx);
             }));
 
-        if collapsed {
+        if !show_labels {
             btn = btn.child(
                 h_flex()
                     .w_full()
@@ -419,68 +421,135 @@ impl Workstation {
         btn
     }
 
-    fn render_sidebar(&self, settings_open: bool, cx: &Context<Self>) -> Div {
-        let t = cx.theme();
+    fn render_sidebar(
+        &self,
+        settings_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let en = self.prefs.english;
         let collapsed = self.sidebar_collapsed;
+        let target_open = if collapsed { 0.0_f32 } else { 1.0_f32 };
+        let open_ratio = self
+            .sidebar_anim
+            .sample(
+                target_open,
+                Transition::new(Duration::from_millis(220)),
+                window,
+                cx,
+            )
+            .value
+            .clamp(0.0, 1.0);
+        let nav_offset = self
+            .nav_anim
+            .sample(
+                page_index(self.page) as f32,
+                Transition::new(Duration::from_millis(200)),
+                window,
+                cx,
+            )
+            .value;
+
+        let t = cx.theme();
+        let show_labels = open_ratio > 0.55;
+        let sidebar_width = rems(3.75 + 9.75 * open_ratio);
         let recipe = cx
             .global::<theme::Palette>()
             .surface(theme::SurfaceTier::Sidebar);
         let task_count = (!self.history.is_empty()).then(|| self.history.len().to_string());
 
+        let toggle_btn = Button::new("sidebar-toggle")
+            .ghost()
+            .small()
+            .icon(
+                Icon::new(if collapsed {
+                    Glyph::PanelLeftOpen
+                } else {
+                    Glyph::PanelLeftClose
+                })
+                .small(),
+            )
+            .accessibility_label(copy::toggle_sidebar(en, collapsed))
+            .tooltip(copy::toggle_sidebar(en, collapsed))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                cx.notify();
+            }));
+
         v_flex()
-            .w(if collapsed { rems(3.5) } else { rems(13.5) })
+            .w(sidebar_width)
             .h_full()
             .flex_shrink_0()
+            .overflow_hidden()
             .bg(recipe.bg)
             .p_2p5()
             .gap_1()
             .child(
-                div()
-                    .mb_2()
-                    .child(self.check_button("sidebar-check", collapsed, cx).w_full()),
+                div().mb_2().child(
+                    self.check_button("sidebar-check", !show_labels, cx)
+                        .w_full(),
+                ),
             )
-            .when(!collapsed, |col| {
-                col.child(
-                    div()
-                        .px_2p5()
-                        .mb_1()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.muted_foreground)
-                        .child(copy::workspace_group(en)),
-                )
+            // 折叠按钮置于侧栏工作区标题行，完全脱离 TitleBar 系统拖拽区域。
+            .child(if show_labels {
+                h_flex()
+                    .h_7()
+                    .mb_0p5()
+                    .px_2p5()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.muted_foreground)
+                            .truncate()
+                            .child(copy::workspace_group(en)),
+                    )
+                    .child(toggle_btn)
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .h_7()
+                    .mb_0p5()
+                    .justify_center()
+                    .items_center()
+                    .child(toggle_btn)
+                    .into_any_element()
             })
-            .children(
-                self.commands
-                    .pages()
-                    .iter()
-                    .copied()
-                    .filter(|&p| p != Page::Settings)
-                    .map(|p| {
-                        let badge = (p == Page::Tasks).then(|| task_count.clone()).flatten();
-                        let alert_dot = p == Page::Logs && self.log_error;
-                        let selected = !settings_open && self.page == p;
-                        self.nav_item(p, selected, badge, alert_dot, cx)
-                    }),
+            .child(
+                v_flex()
+                    .relative()
+                    .gap_1()
+                    // 平滑滑动的圆角玻璃选中胶囊（不绘制左侧竖条）。
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(rems(nav_offset * 2.5))
+                            .h_9()
+                            .rounded_md()
+                            .bg(t.sidebar_accent)
+                            .when(settings_open, |el| el.opacity(0.35)),
+                    )
+                    .children(
+                        self.commands
+                            .pages()
+                            .iter()
+                            .copied()
+                            .filter(|&p| p != Page::Settings)
+                            .map(|p| {
+                                let badge =
+                                    (p == Page::Tasks).then(|| task_count.clone()).flatten();
+                                let alert_dot = p == Page::Logs && self.log_error;
+                                let selected = !settings_open && self.page == p;
+                                self.nav_item(p, selected, show_labels, badge, alert_dot, cx)
+                            }),
+                    ),
             )
             .child(div().flex_1())
-            .child(self.nav_item(Page::Settings, settings_open, None, false, cx))
-            .when(!collapsed, |col| {
-                col.child(
-                    h_flex()
-                        .mt_2()
-                        .pt_2p5()
-                        .px_2p5()
-                        .border_t_1()
-                        .border_color(t.border.opacity(0.65))
-                        .justify_between()
-                        .text_xs()
-                        .text_color(t.muted_foreground)
-                        .child(copy::portable_edition(en))
-                        .child(concat!("v", env!("CARGO_PKG_VERSION"))),
-                )
-            })
+            .child(self.nav_item(Page::Settings, settings_open, show_labels, None, false, cx))
     }
 
     fn overview_page(&self, narrow: bool, cx: &Context<Self>) -> Div {
@@ -488,7 +557,7 @@ impl Workstation {
         let en = self.prefs.english;
         let display_family = theme::display_font_family(cx);
         let recent_check = self.history.iter().find(|e| e.job == Job::Check);
-        let (status_tone, status_label, status_icon, message) = if self.active.is_some() {
+        let (status_tone, status_label, status_icon, message) = if self.checking_visible {
             (
                 kit::Tone::Info,
                 copy::running(en),
@@ -554,13 +623,15 @@ impl Workstation {
                                             kit::StatusPill::new("hero-status", status_label)
                                                 .tone(status_tone)
                                                 .icon(status_icon)
-                                                .pulse(self.active.is_some()),
+                                                .pulse(self.checking_visible),
                                         ),
                                 )
+                                // 固定单行截断，防止状态文案切换时引发整页纵向跳动。
                                 .child(
                                     div()
                                         .text_sm()
                                         .text_color(t.muted_foreground)
+                                        .truncate()
                                         .child(message),
                                 ),
                         ),
@@ -573,7 +644,7 @@ impl Workstation {
                             Button::new("hero-check")
                                 .primary()
                                 .icon(Icon::new(Glyph::FolderCheck).small())
-                                .label(if self.checking.is_some() {
+                                .label(if self.checking_visible {
                                     copy::checking(en)
                                 } else {
                                     copy::job_label(Job::Check, en)
@@ -661,20 +732,22 @@ impl Workstation {
                             })),
                     ),
             )
-            .when_some(self.active, |card, (_, job)| {
-                card.child(
-                    h_flex()
-                        .h_11()
-                        .px_5()
-                        .gap_3()
-                        .border_t_1()
-                        .border_color(t.border.opacity(0.6))
-                        .child(Icon::new(Glyph::Activity).small().text_color(t.info))
-                        .child(div().flex_1().child(copy::job_label(job, en)))
-                        .child(kit::ShimmerHint::new(copy::running(en))),
-                )
+            .when(self.checking_visible, |card| {
+                card.when_some(self.active, |card, (_, job)| {
+                    card.child(
+                        h_flex()
+                            .h_11()
+                            .px_5()
+                            .gap_3()
+                            .border_t_1()
+                            .border_color(t.border.opacity(0.6))
+                            .child(Icon::new(Glyph::Activity).small().text_color(t.info))
+                            .child(div().flex_1().child(copy::job_label(job, en)))
+                            .child(kit::ShimmerHint::new(copy::running(en))),
+                    )
+                })
             })
-            .when(self.history.is_empty() && self.active.is_none(), |card| {
+            .when(self.history.is_empty() && !self.checking_visible, |card| {
                 card.child(
                     div()
                         .px_5()
@@ -890,32 +963,34 @@ impl Workstation {
                     .child(div().w(rems(6.5)).child(copy::col_status(en)))
                     .child(div().w(rems(5.5)).text_right().child("UTC")),
             )
-            .when_some(self.active, |card, (id, job)| {
-                card.child(
-                    h_flex()
-                        .h_12()
-                        .px_5()
-                        .gap_3()
-                        .border_t_1()
-                        .border_color(t.border.opacity(0.6))
-                        .child(
-                            div()
-                                .w(rems(3.5))
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .text_color(t.muted_foreground)
-                                .child(format!("#{id}")),
-                        )
-                        .child(div().flex_1().child(copy::job_label(job, en)))
-                        .child(
-                            div()
-                                .w(rems(6.5))
-                                .child(kit::ShimmerHint::new(copy::running(en))),
-                        )
-                        .child(div().w(rems(5.5)).text_right().text_xs().child("—")),
-                )
+            .when(self.checking_visible, |card| {
+                card.when_some(self.active, |card, (id, job)| {
+                    card.child(
+                        h_flex()
+                            .h_12()
+                            .px_5()
+                            .gap_3()
+                            .border_t_1()
+                            .border_color(t.border.opacity(0.6))
+                            .child(
+                                div()
+                                    .w(rems(3.5))
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .child(format!("#{id}")),
+                            )
+                            .child(div().flex_1().child(copy::job_label(job, en)))
+                            .child(
+                                div()
+                                    .w(rems(6.5))
+                                    .child(kit::ShimmerHint::new(copy::running(en))),
+                            )
+                            .child(div().w(rems(5.5)).text_right().text_xs().child("—")),
+                    )
+                })
             })
-            .when(filtered.is_empty() && self.active.is_none(), |card| {
+            .when(filtered.is_empty() && !self.checking_visible, |card| {
                 card.child(
                     v_flex()
                         .py_10()
@@ -1143,6 +1218,7 @@ impl Workstation {
 impl Render for Workstation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings_open = window.has_active_dialog(cx);
+        let sidebar = self.render_sidebar(settings_open, window, cx);
         let t = cx.theme();
         let en = self.prefs.english;
         let narrow = window.viewport_size().width < px(920.);
@@ -1151,9 +1227,15 @@ impl Render for Workstation {
             Page::Overview => self.overview_page(narrow, cx),
             Page::Tasks => self.tasks_page(cx),
             Page::Logs => self.logs_page(cx),
-            // 设置统一通过居中模态弹窗展示，底层页面回落为概览。
             Page::Settings => self.overview_page(narrow, cx),
         };
+
+        // 切页轻柔淡入上浮过渡动画，提升连续切换的流畅质感。
+        let animated_content = content.with_animation(
+            SharedString::from(format!("page-fade-{}", self.page_epoch)),
+            Animation::new(Duration::from_millis(180)).with_easing(ease_out_cubic),
+            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 6.0)),
+        );
 
         let stage = kit::stage_surface(cx)
             .flex_1()
@@ -1191,7 +1273,7 @@ impl Render for Workstation {
                             copy::err_log_write(en),
                         ))
                     })
-                    .child(content),
+                    .child(animated_content),
             );
 
         v_flex()
@@ -1232,7 +1314,7 @@ impl Render for Workstation {
                     .min_h_0()
                     .min_w_0()
                     .items_stretch()
-                    .child(self.render_sidebar(settings_open, cx))
+                    .child(sidebar)
                     .child(stage),
             )
     }

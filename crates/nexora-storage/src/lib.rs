@@ -1,5 +1,5 @@
 //! 轻量版仅访问程序目录。由内核的串行工作线程独占此适配器。
-use nexora_core::{BackdropStyle, Job, Preferences, Storage, ThemePreset};
+use nexora_core::{BackdropStyle, Job, Preferences, Storage, ThemePreset, ToastPlacement};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -19,10 +19,18 @@ fn invalid() -> io::Error {
 fn parse(text: &str) -> io::Result<Preferences> {
     let cfg = toml::from_str::<toml::Table>(text).map_err(|_| invalid())?;
     // 严格拒绝未知键，避免静默忽略未来字段或拼写错误。
-    if !cfg
-        .keys()
-        .all(|key| matches!(key.as_str(), "schema" | "theme" | "language" | "backdrop"))
-    {
+    if !cfg.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "schema"
+                | "theme"
+                | "language"
+                | "backdrop"
+                | "toast_placement"
+                | "auto_check_updates"
+                | "auto_download_updates"
+        )
+    }) {
         return Err(invalid());
     }
     if cfg.get("schema").and_then(toml::Value::as_integer) != Some(1) {
@@ -38,7 +46,7 @@ fn parse(text: &str) -> io::Result<Preferences> {
         Some("en-US") => true,
         _ => return Err(invalid()),
     };
-    // 旧版 3 键配置缺失 backdrop 时平滑回落至默认液态玻璃；存在时必须合法。
+    // 旧版 3/4 键配置缺失新字段时平滑回落至默认值；存在时必须严格合法。
     let backdrop = match cfg.get("backdrop") {
         None => BackdropStyle::LiquidGlass,
         Some(value) => value
@@ -46,10 +54,28 @@ fn parse(text: &str) -> io::Result<Preferences> {
             .and_then(BackdropStyle::parse)
             .ok_or_else(invalid)?,
     };
+    let toast_placement = match cfg.get("toast_placement") {
+        None => ToastPlacement::default(),
+        Some(value) => value
+            .as_str()
+            .and_then(ToastPlacement::parse)
+            .ok_or_else(invalid)?,
+    };
+    let auto_check_updates = match cfg.get("auto_check_updates") {
+        None => true,
+        Some(value) => value.as_bool().ok_or_else(invalid)?,
+    };
+    let auto_download_updates = match cfg.get("auto_download_updates") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(invalid)?,
+    };
     Ok(Preferences {
         theme,
         backdrop,
         english,
+        toast_placement,
+        auto_check_updates,
+        auto_download_updates,
     })
 }
 
@@ -81,6 +107,10 @@ impl Portable {
             return Err(invalid());
         }
         Ok(Self { root, loaded: None })
+    }
+    /// 返回可执行文件所在便携数据根目录，供入口定位 `./updates` 与清理残留。
+    pub fn root(&self) -> &Path {
+        &self.root
     }
     fn settings(&self) -> PathBuf {
         self.root.join("settings.toml")
@@ -134,8 +164,11 @@ impl Storage for Portable {
         let theme = p.theme.id();
         let backdrop = p.backdrop.id();
         let language = if p.english { "en-US" } else { "zh-CN" };
+        let placement = p.toast_placement.id();
+        let auto_check = p.auto_check_updates;
+        let auto_download = p.auto_download_updates;
         let text = format!(
-            "schema = 1\ntheme = \"{theme}\"\nbackdrop = \"{backdrop}\"\nlanguage = \"{language}\"\n"
+            "schema = 1\ntheme = \"{theme}\"\nbackdrop = \"{backdrop}\"\nlanguage = \"{language}\"\ntoast_placement = \"{placement}\"\nauto_check_updates = {auto_check}\nauto_download_updates = {auto_download}\n"
         );
         self.temporary(text.as_bytes(), |temp| {
             // 未成功读取过的文件（包括未来版本）和外部修改都不能被默认设置覆盖。
@@ -208,6 +241,9 @@ mod tests {
             theme: ThemePreset::Amethyst,
             backdrop: BackdropStyle::Acrylic,
             english: true,
+            toast_placement: ToastPlacement::BottomLeft,
+            auto_check_updates: false,
+            auto_download_updates: true,
         };
         store.save(p).unwrap();
         assert_eq!(store.load().unwrap(), p);
@@ -229,6 +265,7 @@ mod tests {
                 theme: ThemePreset::Obsidian,
                 backdrop: BackdropStyle::LiquidGlass,
                 english: false,
+                ..Preferences::default()
             }
         );
 
@@ -243,6 +280,22 @@ mod tests {
                 theme: ThemePreset::Frost,
                 backdrop: BackdropStyle::LiquidGlass,
                 english: true,
+                ..Preferences::default()
+            }
+        );
+
+        fs::write(
+            store.settings(),
+            "schema = 1\ntheme = \"aurora\"\nbackdrop = \"mica\"\nlanguage = \"zh-CN\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            store.load().unwrap(),
+            Preferences {
+                theme: ThemePreset::Aurora,
+                backdrop: BackdropStyle::Mica,
+                english: false,
+                ..Preferences::default()
             }
         );
     }
@@ -256,6 +309,9 @@ mod tests {
             "schema = 1\ntheme = 'dark'\nlanguage = 'fr'",
             "schema = 1\ntheme = 'unknown'\nlanguage = 'zh-CN'",
             "schema = 1\ntheme = 'obsidian'\nbackdrop = 'blur'\nlanguage = 'zh-CN'",
+            "schema = 1\ntheme = 'obsidian'\nlanguage = 'zh-CN'\ntoast_placement = 'middle'",
+            "schema = 1\ntheme = 'obsidian'\nlanguage = 'zh-CN'\nauto_check_updates = 'yes'",
+            "schema = 1\ntheme = 'obsidian'\nlanguage = 'zh-CN'\nauto_download_updates = 1",
             "schema = 1\ntheme = 'obsidian'\nlanguage = 'zh-CN'\nextra = true",
         ] {
             fs::write(store.settings(), text).unwrap();

@@ -1,7 +1,7 @@
 //! 居中弹出式设置界面：使用 GPUI Kit `Dialog` 管理遮罩、焦点栈与 `Esc` 关闭，
 //! 底层工作区视图及其筛选状态保持原样。
 
-use super::{Workstation, copy, kit, theme};
+use super::{Workstation, copy, kit, theme, toast, update_ui};
 use gpui_kit::{
     assets::IconName as Glyph,
     base::motion::{Transition, TransitionState},
@@ -10,6 +10,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         h_flex,
         kbd::Kbd,
+        link::Link,
         scroll::ScrollableElement as _,
         tab::TabBar,
         v_flex,
@@ -17,7 +18,9 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use nexora_core::{BackdropStyle, Command, Job, Preferences, ThemePreset};
+use nexora_core::{
+    BackdropStyle, Command, Job, Preferences, REPOSITORY, Release, ThemePreset, ToastPlacement,
+};
 use std::time::Duration;
 
 /// 设置弹窗左侧导航分区。
@@ -27,14 +30,16 @@ pub(super) enum SettingsSection {
     Appearance,
     Language,
     Portable,
+    Updates,
     Shortcuts,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Appearance,
         Self::Language,
         Self::Portable,
+        Self::Updates,
         Self::Shortcuts,
     ];
 
@@ -43,7 +48,8 @@ impl SettingsSection {
             Self::Appearance => 0,
             Self::Language => 1,
             Self::Portable => 2,
-            Self::Shortcuts => 3,
+            Self::Updates => 3,
+            Self::Shortcuts => 4,
         }
     }
 
@@ -63,6 +69,11 @@ impl SettingsSection {
                 "settings-nav-portable",
                 copy::section_portable(english),
                 Glyph::HardDrive,
+            ),
+            Self::Updates => (
+                "settings-nav-updates",
+                copy::section_updates(english),
+                Glyph::RotateCw,
             ),
             Self::Shortcuts => (
                 "settings-nav-shortcuts",
@@ -280,6 +291,7 @@ impl Workstation {
                 }
                 SettingsSection::Language => self.settings_language(cx).into_any_element(),
                 SettingsSection::Portable => self.settings_portable(cx).into_any_element(),
+                SettingsSection::Updates => self.settings_updates(cx).into_any_element(),
                 SettingsSection::Shortcuts => self.settings_shortcuts(cx).into_any_element(),
             });
 
@@ -508,6 +520,279 @@ impl Workstation {
                             .child(copy::backdrop_desc(self.prefs.backdrop, en)),
                     ),
             )
+            .child(
+                kit::surface_card(cx).p_4().gap_3().child(
+                    h_flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(copy::toast_placement_label(en)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    TabBar::new("settings-toast-placement")
+                                        .segmented()
+                                        .small()
+                                        .selected_index(self.prefs.toast_placement.index())
+                                        .children(
+                                            ToastPlacement::ALL
+                                                .into_iter()
+                                                .map(|p| copy::toast_placement_name(p, en)),
+                                        )
+                                        .on_click(cx.listener(|this, ix: &usize, w, cx| {
+                                            let toast_placement = ToastPlacement::from_index(*ix);
+                                            this.change(
+                                                Preferences {
+                                                    toast_placement,
+                                                    ..this.prefs
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("settings-test-toast")
+                                        .outline()
+                                        .small()
+                                        .icon(Icon::new(Glyph::Bell).xsmall())
+                                        .label(copy::test_toast_label(en))
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            let en = this.prefs.english;
+                                            toast::push(
+                                                w,
+                                                cx,
+                                                toast::ToastKind::Info,
+                                                this.prefs.toast_placement,
+                                                copy::test_toast_title(en),
+                                                copy::test_toast_body(en),
+                                            );
+                                        })),
+                                ),
+                        ),
+                ),
+            )
+    }
+
+    fn settings_updates(&self, cx: &Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let en = self.prefs.english;
+        let mono = t.mono_font_family.clone();
+        let busy = self.release.is_busy();
+        let (pill_tone, pill_text, pill_icon) = match &self.release {
+            Release::Idle => (
+                kit::Tone::Neutral,
+                concat!("v", env!("CARGO_PKG_VERSION")).to_owned(),
+                Glyph::Info,
+            ),
+            Release::Checking => (
+                kit::Tone::Info,
+                copy::update_checking(en).to_owned(),
+                Glyph::RotateCw,
+            ),
+            Release::Current => (
+                kit::Tone::Success,
+                copy::update_up_to_date(en).to_owned(),
+                Glyph::CircleCheck,
+            ),
+            Release::Available(info) => (
+                kit::Tone::Info,
+                copy::update_dialog_title(&info.version, en),
+                Glyph::ArrowUp,
+            ),
+            Release::Downloading {
+                downloaded, total, ..
+            } => {
+                let text = match update_ui::download_percent(*downloaded, *total) {
+                    Some(pct) => format!("{}%", pct.floor() as u32),
+                    None => update_ui::format_bytes(*downloaded),
+                };
+                (kit::Tone::Info, text, Glyph::Download)
+            }
+            Release::Verifying(_) => (
+                kit::Tone::Info,
+                copy::update_verifying_short(en).to_owned(),
+                Glyph::Shield,
+            ),
+            Release::Ready { info, .. } => (
+                kit::Tone::Success,
+                copy::update_ready_title(&info.version, en),
+                Glyph::CircleArrowUp,
+            ),
+            Release::UpdateError { .. } => (
+                kit::Tone::Danger,
+                copy::update_failed_short(en).to_owned(),
+                Glyph::CircleAlert,
+            ),
+            Release::Unavailable => (
+                kit::Tone::Neutral,
+                copy::update_unavailable(en).to_owned(),
+                Glyph::Info,
+            ),
+            Release::Failed => (
+                kit::Tone::Warning,
+                copy::update_check_failed(en).to_owned(),
+                Glyph::CircleAlert,
+            ),
+        };
+        let has_release_info = self.release.info().is_some();
+
+        v_flex().gap_4().child(
+            kit::surface_card(cx)
+                .p_5()
+                .gap_4()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(copy::update_current_version(en)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mono)
+                                                .text_xs()
+                                                .text_color(t.muted_foreground)
+                                                .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                                        ),
+                                )
+                                .child(
+                                    kit::StatusPill::new("settings-update-status", pill_text)
+                                        .tone(pill_tone)
+                                        .icon(pill_icon)
+                                        .pulse(busy),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .when(has_release_info, |row| {
+                                    row.child(
+                                        Button::new("settings-open-update-dialog")
+                                            .primary()
+                                            .small()
+                                            .label(copy::update_open_dialog(en))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                w.close_dialog(cx);
+                                                this.open_update_dialog(w, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("settings-check-update")
+                                        .outline()
+                                        .small()
+                                        .icon(Icon::new(Glyph::RotateCw).xsmall())
+                                        .label(if busy {
+                                            copy::update_checking(en)
+                                        } else {
+                                            copy::update_check_now(en)
+                                        })
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.check_updates_manual(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .border_t_1()
+                        .border_color(t.border)
+                        .child(
+                            h_flex()
+                                .h_11()
+                                .justify_between()
+                                .items_center()
+                                .child(div().text_sm().child(copy::update_auto_check(en)))
+                                .child(
+                                    kit::styled_switch(
+                                        "settings-auto-check-updates",
+                                        self.prefs.auto_check_updates,
+                                        cx,
+                                    )
+                                    .on_change(cx.listener(
+                                        |this, checked: &bool, w, cx| {
+                                            this.change(
+                                                Preferences {
+                                                    auto_check_updates: *checked,
+                                                    ..this.prefs
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .h_11()
+                                .justify_between()
+                                .items_center()
+                                .border_t_1()
+                                .border_color(t.border.opacity(0.6))
+                                .child(div().text_sm().child(copy::update_auto_download(en)))
+                                .child(
+                                    kit::styled_switch(
+                                        "settings-auto-download-updates",
+                                        self.prefs.auto_download_updates,
+                                        cx,
+                                    )
+                                    .on_change(cx.listener(
+                                        |this, checked: &bool, w, cx| {
+                                            this.change(
+                                                Preferences {
+                                                    auto_download_updates: *checked,
+                                                    ..this.prefs
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .h_11()
+                                .justify_between()
+                                .items_center()
+                                .border_t_1()
+                                .border_color(t.border.opacity(0.6))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.muted_foreground)
+                                        .child(copy::update_source_label(en)),
+                                )
+                                .child(
+                                    Link::new("settings-update-repo-link")
+                                        .href(REPOSITORY)
+                                        .child(REPOSITORY),
+                                ),
+                        ),
+                ),
+        )
     }
 
     fn settings_language(&self, cx: &Context<Self>) -> impl IntoElement {

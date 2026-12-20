@@ -259,6 +259,7 @@ pub struct Palette {
     pub light: bool,
     pub backdrop: BackdropStyle,
     pub hero_number: Hsla,
+    pub switch_checked: Hsla,
     pub card_bg: Hsla,
     pub card_border: Hsla,
     pub line_strong: Hsla,
@@ -522,13 +523,7 @@ impl Palette {
                     }
                     SurfaceTier::Elevated | SurfaceTier::Overlay => {
                         let is_modal = matches!(tier, SurfaceTier::Overlay);
-                        let (a_top, a_bot) = if is_modal {
-                            if dark { (0.96, 0.94) } else { (0.97, 0.95) }
-                        } else if dark {
-                            (0.95, 0.92)
-                        } else {
-                            (0.96, 0.93)
-                        };
+                        let (a_top, a_bot) = if is_modal { (0.99, 0.98) } else { (0.98, 0.96) };
                         let top = blend_hsla(
                             self.surface_elevated,
                             white,
@@ -724,13 +719,7 @@ impl Palette {
                     }
                     SurfaceTier::Elevated | SurfaceTier::Overlay => {
                         let is_modal = matches!(tier, SurfaceTier::Overlay);
-                        let (a_top, a_bot) = if is_modal {
-                            if dark { (0.96, 0.94) } else { (0.97, 0.95) }
-                        } else if dark {
-                            (0.95, 0.92)
-                        } else {
-                            (0.96, 0.93)
-                        };
+                        let (a_top, a_bot) = if is_modal { (0.99, 0.98) } else { (0.98, 0.96) };
                         let top = blend_hsla(
                             self.surface_elevated,
                             white,
@@ -960,6 +949,13 @@ pub fn compile_for_backdrop(seeds: Seeds, backdrop: BackdropStyle) -> (ThemeColo
         c.secondary_foreground = readable_muted_rgb.to_hsla();
     }
     c.caret = seeds.chart.to_hsla();
+    // 开关关闭态保留清晰底槽，激活态使用独立高饱和强调色配合纯白滑块。
+    c.switch = Rgb::mix(s.overlay, bg, if light { 0.28 } else { 0.24 }).to_hsla();
+    c.switch_thumb = Rgb::hex(0xffffff).to_hsla();
+    let mut switch_checked = seeds.chart.to_hsla();
+    switch_checked.s = switch_checked.s.max(0.68);
+    switch_checked.l = switch_checked.l.clamp(0.42, 0.48);
+    switch_checked.a = 1.0;
 
     c.group_box = card_bg;
     c.group_box_foreground = seeds.text.to_hsla();
@@ -1081,6 +1077,7 @@ pub fn compile_for_backdrop(seeds: Seeds, backdrop: BackdropStyle) -> (ThemeColo
         light,
         backdrop,
         hero_number: hero_number_rgb.to_hsla(),
+        switch_checked,
         card_bg,
         card_border: card_border_rgb.to_hsla(),
         line_strong: line_strong_rgb.to_hsla(),
@@ -1255,6 +1252,7 @@ pub fn sync(prefs: &Preferences, window: &mut Window, cx: &mut App) {
         theme.focus_ring = false;
         theme.radius = palette.control_radius;
         theme.radius_lg = palette.card_radius;
+        theme.notification.placement = crate::toast::anchor_for(prefs.toast_placement);
 
         if has_ambient_glow(effective_backdrop) {
             // colors.<field> 已与 solid_bg 相等，ThemeTokens::reconcile 会保留以下渐变。

@@ -6,7 +6,8 @@ use gpui_kit::{
     IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _, Window,
     assets::IconName as Glyph,
     component::{
-        ActiveTheme as _, Icon, Sizable as _, h_flex, shimmer::ShimmerText, tag::Tag, v_flex,
+        ActiveTheme as _, Icon, Sizable as _, h_flex, shimmer::ShimmerText, switch::Switch,
+        tag::Tag, v_flex,
     },
     div, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder as _,
@@ -100,7 +101,7 @@ pub fn apply_overlay_surface<S: gpui_kit::Styled>(el: S, cx: &App) -> S {
         .text_color(cx.theme().foreground)
 }
 
-/// 将高可读轻浮层表面（`SurfaceTier::Elevated`）应用到快捷外观 `Popover`。
+/// 将高可读轻浮层表面（`SurfaceTier::Elevated`）应用到快捷外观 `Popover` 或应用内通知。
 pub fn apply_elevated_surface<S: gpui_kit::Styled>(el: S, cx: &App) -> S {
     let recipe = cx.global::<Palette>().surface(SurfaceTier::Elevated);
     el.bg(recipe.bg)
@@ -109,6 +110,14 @@ pub fn apply_elevated_surface<S: gpui_kit::Styled>(el: S, cx: &App) -> S {
         .rounded(recipe.radius)
         .shadow(recipe.shadows)
         .text_color(cx.theme().foreground)
+}
+
+/// 统一配色的开关控件：饱和激活底槽配纯白滑块，避免深色主题下与浅强调色叠成白块。
+pub fn styled_switch(id: impl Into<ElementId>, checked: bool, cx: &App) -> Switch {
+    Switch::new(id)
+        .small()
+        .checked(checked)
+        .color(cx.global::<Palette>().switch_checked)
 }
 
 /// 由当前主题 `Palette` 派生的流光渐变超椭圆品牌徽标。

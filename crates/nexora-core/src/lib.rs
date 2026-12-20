@@ -1,7 +1,12 @@
-//! 内置工作站命令。UI 只提交意图，IO 由可排空的工作线程持有。
+//! 内置工作站命令与安全自更新协调。UI 只提交意图，本地 IO 与网络更新分别由独立后台线程持有。
+mod releases;
+mod updater;
+
 pub use async_channel::Receiver;
 use async_channel::{Sender, TrySendError};
+pub use releases::{REPOSITORY, Release, ReleaseInfo, UpdateWorker, Updates, start_updates};
 use std::{io, thread, time::SystemTime};
+pub use updater::{PendingInstall, UpdateFailure, cleanup_stale_updates};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -127,12 +132,94 @@ impl BackdropStyle {
     }
 }
 
-/// 工作站会话与便携配置共用的用户偏好快照。
+/// 应用内通知显示方位。纯数据枚举，具体锚点由 UI 层映射。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToastPlacement {
+    TopLeft,
+    TopCenter,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl ToastPlacement {
+    /// 全部通知方位，按设置面板分段控件顺序排列。
+    pub const ALL: [Self; 6] = [
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    /// 返回写入 `settings.toml` 的稳定标识。
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left",
+            Self::TopCenter => "top-center",
+            Self::TopRight => "top-right",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomCenter => "bottom-center",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+
+    /// 解析配置中的通知方位标识。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "top-left" => Some(Self::TopLeft),
+            "top-center" => Some(Self::TopCenter),
+            "top-right" => Some(Self::TopRight),
+            "bottom-left" => Some(Self::BottomLeft),
+            "bottom-center" => Some(Self::BottomCenter),
+            "bottom-right" => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+
+    /// 对应 `ALL` 中的索引。
+    pub fn index(self) -> usize {
+        match self {
+            Self::TopLeft => 0,
+            Self::TopCenter => 1,
+            Self::TopRight => 2,
+            Self::BottomLeft => 3,
+            Self::BottomCenter => 4,
+            Self::BottomRight => 5,
+        }
+    }
+
+    /// 从索引还原方位，越界时回落为默认右上角。
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or_default()
+    }
+}
+
+/// 工作站会话与便携配置共用的用户偏好快照。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preferences {
     pub theme: ThemePreset,
     pub backdrop: BackdropStyle,
     pub english: bool,
+    pub toast_placement: ToastPlacement,
+    pub auto_check_updates: bool,
+    pub auto_download_updates: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreset::default(),
+            backdrop: BackdropStyle::default(),
+            english: false,
+            toast_placement: ToastPlacement::default(),
+            auto_check_updates: true,
+            auto_download_updates: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,6 +429,9 @@ mod tests {
             theme: ThemePreset::Aurora,
             backdrop: BackdropStyle::Acrylic,
             english: true,
+            toast_placement: ToastPlacement::BottomRight,
+            auto_check_updates: false,
+            auto_download_updates: true,
         };
         for (index, job) in [Job::Save(p), Job::Check, Job::Load]
             .into_iter()
@@ -381,12 +471,22 @@ mod tests {
         }
         assert_eq!(BackdropStyle::parse("glass"), None);
 
+        for placement in ToastPlacement::ALL {
+            assert_eq!(ToastPlacement::parse(placement.id()), Some(placement));
+            assert_eq!(ToastPlacement::from_index(placement.index()), placement);
+        }
+        assert_eq!(ToastPlacement::parse("center"), None);
+        assert_eq!(ToastPlacement::from_index(99), ToastPlacement::TopRight);
+
         assert_eq!(
             Preferences::default(),
             Preferences {
                 theme: ThemePreset::Obsidian,
                 backdrop: BackdropStyle::LiquidGlass,
                 english: false,
+                toast_placement: ToastPlacement::TopRight,
+                auto_check_updates: true,
+                auto_download_updates: false,
             }
         );
     }

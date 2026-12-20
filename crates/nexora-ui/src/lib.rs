@@ -1,19 +1,26 @@
-//! GPUI 实体只持有页面与会话快照。入口负责后台工作线程的生命周期。
+//! GPUI 实体只持有页面与会话快照。入口负责后台 IO 与更新线程的生命周期。
 mod copy;
 mod kit;
 mod settings;
 mod theme;
+mod toast;
+mod update_ui;
 mod view;
 
 use gpui_kit::{
+    base::motion::TransitionState,
     component::{TitleBar, WindowExt},
     *,
 };
 use nexora_core::{
-    Command, Commands, Event, Job, Page, Preferences, Receipt, Receiver, ThemePreset,
+    Command, Commands, Event, Job, Page, Preferences, Receipt, Receiver, Release, ThemePreset,
+    Updates,
 };
 use settings::SettingsSection;
-use std::{collections::VecDeque, time::UNIX_EPOCH};
+use std::{
+    collections::VecDeque,
+    time::{Duration, UNIX_EPOCH},
+};
 use view::{LogFilter, TaskFilter};
 
 gpui_kit::actions!(
@@ -28,7 +35,12 @@ gpui_kit::actions!(
     ]
 );
 
-pub fn run(commands: Commands, events: Receiver<Event>) {
+pub fn run(
+    commands: Commands,
+    events: Receiver<Event>,
+    updates: Updates,
+    update_events: Receiver<()>,
+) {
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         component::set_locale("zh-CN");
@@ -56,7 +68,7 @@ pub fn run(commands: Commands, events: Receiver<Event>) {
         };
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("Nexora");
-            cx.new(|cx| Workstation::new(commands, events, window, cx))
+            cx.new(|cx| Workstation::new(commands, events, updates, update_events, window, cx))
         });
         cx.spawn(async move |cx| {
             if let Err(error) = opening.await {
@@ -78,28 +90,39 @@ struct Entry {
 
 struct Workstation {
     commands: Commands,
+    updates: Updates,
+    release: Release,
+    manual_update_check: bool,
     focus: FocusHandle,
     page: Page,
+    page_epoch: u64,
     prefs: Preferences,
     settings_section: SettingsSection,
     sidebar_collapsed: bool,
+    sidebar_anim: TransitionState<f32>,
+    nav_anim: TransitionState<f32>,
     task_filter: TaskFilter,
     log_filter: LogFilter,
     ready: bool,
     saving: Option<u64>,
     checking: Option<u64>,
+    checking_visible: bool,
+    check_hint_epoch: u64,
     active: Option<(u64, Job)>,
     rejected: bool,
     settings_error: bool,
     log_error: bool,
     history: VecDeque<Entry>,
     _events: Task<()>,
+    _update_events: Task<()>,
 }
 
 impl Workstation {
     fn new(
         commands: Commands,
         events: Receiver<Event>,
+        updates: Updates,
+        update_events: Receiver<()>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -118,6 +141,19 @@ impl Workstation {
                 }
             }
         });
+        let update_window = window.window_handle();
+        let update_listener = cx.spawn(async move |this, cx| {
+            while update_events.recv().await.is_ok() {
+                let updated = update_window
+                    .update(cx, |_, w, cx| {
+                        this.update(cx, |this, cx| this.receive_update(w, cx))
+                    })
+                    .and_then(|res| res);
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
         // 当处于「跟随系统」主题时，系统深浅切换后立即重新派生主题令牌。
         cx.observe_window_appearance(window, |this, w, cx| {
             if this.prefs.theme == ThemePreset::System {
@@ -126,24 +162,34 @@ impl Workstation {
             }
         })
         .detach();
+        let initial_release = updates.snapshot();
         let mut this = Self {
             commands,
+            updates,
+            release: initial_release,
+            manual_update_check: false,
             focus,
             page: Page::Overview,
+            page_epoch: 0,
             prefs: Preferences::default(),
             settings_section: SettingsSection::default(),
             sidebar_collapsed: false,
+            sidebar_anim: TransitionState::default(),
+            nav_anim: TransitionState::default(),
             task_filter: TaskFilter::default(),
             log_filter: LogFilter::default(),
             ready: false,
             saving: None,
             checking: None,
+            checking_visible: false,
+            check_hint_epoch: 0,
             active: None,
             rejected: false,
             settings_error: false,
             log_error: false,
             history: VecDeque::new(),
             _events: listener,
+            _update_events: update_listener,
         };
         theme::sync(&this.prefs, window, cx);
         this.send(Command::Run(Job::Load), window, cx);
@@ -158,14 +204,45 @@ impl Workstation {
                 if window.has_active_dialog(cx) {
                     window.close_dialog(cx);
                 }
-                self.page = page;
+                if self.page != page {
+                    self.page = page;
+                    self.page_epoch = self.page_epoch.wrapping_add(1);
+                }
             }
             Ok(Receipt::Queued(id)) => match cmd {
                 Command::Run(Job::Save(_)) => self.saving = Some(id),
-                Command::Run(Job::Check) => self.checking = Some(id),
+                Command::Run(Job::Check) => {
+                    self.checking = Some(id);
+                    // 延迟 150ms 才显示忙碌文案，彻底避免瞬时本地检查造成闪屏抖动。
+                    self.checking_visible = false;
+                    self.check_hint_epoch = self.check_hint_epoch.wrapping_add(1);
+                    let epoch = self.check_hint_epoch;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(150))
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.checking.is_some() && this.check_hint_epoch == epoch {
+                                this.checking_visible = true;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 _ => {}
             },
-            Err(_) => self.rejected = true,
+            Err(_) => {
+                self.rejected = true;
+                toast::push(
+                    window,
+                    cx,
+                    toast::ToastKind::Warning,
+                    self.prefs.toast_placement,
+                    copy::page_title(self.page, self.prefs.english),
+                    copy::err_rejected(self.prefs.english),
+                );
+            }
         }
         cx.notify();
     }
@@ -183,6 +260,15 @@ impl Workstation {
         }
     }
 
+    fn check_updates_manual(&mut self, cx: &mut Context<Self>) {
+        if self.release.is_busy() {
+            return;
+        }
+        self.manual_update_check = true;
+        self.updates.check(self.prefs.auto_download_updates);
+        cx.notify();
+    }
+
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Started(id, job) => self.active = Some((id, job)),
@@ -195,21 +281,55 @@ impl Workstation {
             } => {
                 self.active = None;
                 self.log_error = !logged;
+                let en = self.prefs.english;
                 match job {
                     Job::Load => {
                         self.ready = true;
                         self.settings_error = result.is_err();
                         if let Ok(p) = &result {
-                            self.prefs = *p;
-                            theme::sync(&self.prefs, window, cx);
+                            // 仅在加载到的偏好与当前默认不同时同步主题，避免启动时多一次整窗闪刷。
+                            if *p != self.prefs {
+                                self.prefs = *p;
+                                theme::sync(&self.prefs, window, cx);
+                            }
+                        }
+                        if self.prefs.auto_check_updates {
+                            self.updates.check(self.prefs.auto_download_updates);
                         }
                     }
-                    // 旧保存回执只进入历史，不能覆盖刚切换的主题、材质或语言。
+                    // 旧保存回执只进入历史，不能覆盖刚切换的偏好。
                     Job::Save(_) if self.saving == Some(id) => {
                         self.saving = None;
                         self.settings_error = result.is_err();
+                        if result.is_err() {
+                            toast::push(
+                                window,
+                                cx,
+                                toast::ToastKind::Warning,
+                                self.prefs.toast_placement,
+                                copy::settings_dialog_title(en),
+                                copy::err_settings_session_only(en),
+                            );
+                        }
                     }
-                    Job::Check if self.checking == Some(id) => self.checking = None,
+                    Job::Check if self.checking == Some(id) => {
+                        self.checking = None;
+                        self.checking_visible = false;
+                        self.check_hint_epoch = self.check_hint_epoch.wrapping_add(1);
+                        let (kind, msg) = if result.is_ok() {
+                            (toast::ToastKind::Success, copy::portable_ready(en))
+                        } else {
+                            (toast::ToastKind::Error, copy::portable_failed(en))
+                        };
+                        toast::push(
+                            window,
+                            cx,
+                            kind,
+                            self.prefs.toast_placement,
+                            copy::job_label(Job::Check, en),
+                            msg,
+                        );
+                    }
                     _ => {}
                 }
                 let s = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -222,6 +342,108 @@ impl Workstation {
                 });
                 self.history.truncate(50);
             }
+        }
+        cx.notify();
+    }
+
+    fn receive_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.updates.snapshot();
+        let prev = std::mem::replace(&mut self.release, next.clone());
+        let en = self.prefs.english;
+        let placement = self.prefs.toast_placement;
+
+        // 实时刷新打开中的更新详情弹窗或设置弹窗进度条。
+        if window.has_active_dialog(cx) {
+            window.refresh();
+        }
+
+        let view = cx.weak_entity();
+        match &next {
+            Release::Available(info)
+                if !matches!(
+                    prev,
+                    Release::Available(_)
+                        | Release::Downloading { .. }
+                        | Release::Verifying(_)
+                        | Release::Ready { .. }
+                ) =>
+            {
+                self.manual_update_check = false;
+                let title = copy::update_dialog_title(&info.version, en);
+                let body = copy::update_hover_download(en);
+                toast::push_clickable(
+                    window,
+                    cx,
+                    toast::ToastKind::Info,
+                    placement,
+                    title,
+                    body,
+                    move |_, w, cx| {
+                        let _ = view.update(cx, |this, cx| this.open_update_dialog(w, cx));
+                    },
+                );
+            }
+            Release::Ready { info, .. } if !matches!(prev, Release::Ready { .. }) => {
+                self.manual_update_check = false;
+                let title = copy::update_ready_title(&info.version, en);
+                let body = copy::update_hover_restart(en);
+                toast::push_clickable(
+                    window,
+                    cx,
+                    toast::ToastKind::Success,
+                    placement,
+                    title,
+                    body,
+                    move |_, w, cx| {
+                        let _ = view.update(cx, |this, cx| this.open_update_dialog(w, cx));
+                    },
+                );
+            }
+            Release::UpdateError { reason, .. } if !matches!(prev, Release::UpdateError { .. }) => {
+                self.manual_update_check = false;
+                toast::push(
+                    window,
+                    cx,
+                    toast::ToastKind::Error,
+                    placement,
+                    copy::update_failed_short(en),
+                    update_ui::update_failure_copy(*reason, en),
+                );
+            }
+            Release::Current if self.manual_update_check => {
+                self.manual_update_check = false;
+                toast::push(
+                    window,
+                    cx,
+                    toast::ToastKind::Success,
+                    placement,
+                    copy::section_updates(en),
+                    copy::update_up_to_date(en),
+                );
+            }
+            Release::Unavailable if self.manual_update_check => {
+                self.manual_update_check = false;
+                toast::push(
+                    window,
+                    cx,
+                    toast::ToastKind::Info,
+                    placement,
+                    copy::section_updates(en),
+                    copy::update_unavailable(en),
+                );
+            }
+            Release::Failed if self.manual_update_check => {
+                self.manual_update_check = false;
+                toast::push(
+                    window,
+                    cx,
+                    toast::ToastKind::Warning,
+                    placement,
+                    copy::section_updates(en),
+                    copy::update_check_failed(en),
+                );
+            }
+            _ => {}
         }
         cx.notify();
     }

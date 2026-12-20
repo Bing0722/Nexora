@@ -188,8 +188,8 @@ pub const fn portable_failed(english: bool) -> &'static str {
 pub const fn portable_pending(english: bool) -> &'static str {
     tr(
         english,
-        "设置与滚动日志随程序保存于同一目录，点击检查以验证可写性。",
-        "Settings and rotating logs stay beside the executable. Run a check to verify access.",
+        "设置与滚动日志随程序保存于同一目录。",
+        "Settings and rotating logs stay beside the executable.",
     )
 }
 
@@ -368,4 +368,261 @@ pub fn shortcut_desc(english: bool, key: &str) -> &'static str {
         ),
         _ => "",
     }
+}
+
+// ─────────────────────────── 通知与更新文案 ───────────────────────────
+
+pub const fn toast_placement_label(english: bool) -> &'static str {
+    tr(english, "通知位置", "Notification position")
+}
+
+pub const fn toast_placement_name(
+    placement: nexora_core::ToastPlacement,
+    english: bool,
+) -> &'static str {
+    use nexora_core::ToastPlacement as P;
+    match placement {
+        P::TopLeft => tr(english, "左上", "TL"),
+        P::TopCenter => tr(english, "顶部", "TC"),
+        P::TopRight => tr(english, "右上", "TR"),
+        P::BottomLeft => tr(english, "左下", "BL"),
+        P::BottomCenter => tr(english, "底部", "BC"),
+        P::BottomRight => tr(english, "右下", "BR"),
+    }
+}
+
+pub const fn test_toast_label(english: bool) -> &'static str {
+    tr(english, "测试通知", "Test notification")
+}
+
+pub const fn test_toast_title(english: bool) -> &'static str {
+    tr(english, "通知预览", "Notification preview")
+}
+
+pub const fn test_toast_body(english: bool) -> &'static str {
+    tr(
+        english,
+        "通知将在此位置以高密度磨砂浮层显示。",
+        "Notifications appear here on a frosted overlay.",
+    )
+}
+
+pub const fn section_updates(english: bool) -> &'static str {
+    tr(english, "软件更新", "Updates")
+}
+
+pub const fn update_current_version(english: bool) -> &'static str {
+    tr(english, "当前版本", "Current version")
+}
+
+pub const fn update_check_now(english: bool) -> &'static str {
+    tr(english, "检查更新", "Check for updates")
+}
+
+pub const fn update_checking(english: bool) -> &'static str {
+    tr(english, "正在检查…", "Checking…")
+}
+
+pub const fn update_up_to_date(english: bool) -> &'static str {
+    tr(english, "当前已是最新版本。", "You are up to date.")
+}
+
+pub const fn update_unavailable(english: bool) -> &'static str {
+    tr(
+        english,
+        "官方仓库尚未发布正式版本。",
+        "No formal release has been published yet.",
+    )
+}
+
+pub const fn update_check_failed(english: bool) -> &'static str {
+    tr(
+        english,
+        "暂时无法连接到 GitHub 检查更新。",
+        "Could not reach GitHub to check for updates.",
+    )
+}
+
+pub const fn update_auto_check(english: bool) -> &'static str {
+    tr(english, "启动时自动检查更新", "Check on startup")
+}
+
+pub const fn update_auto_download(english: bool) -> &'static str {
+    tr(
+        english,
+        "发现新版后自动下载",
+        "Download updates automatically",
+    )
+}
+
+pub const fn update_open_dialog(english: bool) -> &'static str {
+    tr(english, "查看详情…", "View details…")
+}
+
+pub const fn update_open_page(english: bool) -> &'static str {
+    tr(english, "打开发布页", "Release page")
+}
+
+pub fn update_dialog_title(version: &str, english: bool) -> String {
+    if english {
+        format!("Nexora v{version} available")
+    } else {
+        format!("发现新版本 v{version}")
+    }
+}
+
+pub fn update_ready_title(version: &str, english: bool) -> String {
+    if english {
+        format!("v{version} ready to install")
+    } else {
+        format!("v{version} 已就绪，重启安装")
+    }
+}
+
+pub const fn update_verifying_short(english: bool) -> &'static str {
+    tr(english, "校验中", "Verifying")
+}
+
+pub const fn update_ready_short(english: bool) -> &'static str {
+    tr(english, "可重启安装", "Ready")
+}
+
+pub const fn update_failed_short(english: bool) -> &'static str {
+    tr(english, "更新失败", "Update failed")
+}
+
+pub const fn update_no_notes(english: bool) -> &'static str {
+    tr(english, "暂无更新说明。", "No release notes provided.")
+}
+
+pub const fn update_notes_heading(english: bool) -> &'static str {
+    tr(english, "更新内容", "Release notes")
+}
+
+pub const fn update_sha_verified(english: bool) -> &'static str {
+    tr(english, "SHA-256 校验", "SHA-256 verified")
+}
+
+pub const fn update_downloading_label(english: bool) -> &'static str {
+    tr(english, "正在下载安装包…", "Downloading update…")
+}
+
+pub const fn update_verifying_hint(english: bool) -> &'static str {
+    tr(
+        english,
+        "正在校验签名与完整性…",
+        "Verifying package integrity…",
+    )
+}
+
+pub const fn update_ready_banner(english: bool) -> &'static str {
+    tr(
+        english,
+        "安装包已通过校验，退出并重启后自动替换升级。",
+        "Verified. Restart to apply the update safely.",
+    )
+}
+
+pub const fn update_manual_only(english: bool) -> &'static str {
+    tr(
+        english,
+        "此版本缺少自动校验摘要，请前往发布页手动下载。",
+        "No integrity digest found. Download manually from the release page.",
+    )
+}
+
+pub const fn update_hover_download(english: bool) -> &'static str {
+    tr(english, "点击查看详情并下载", "Click to view and download")
+}
+
+pub const fn update_hover_manual(english: bool) -> &'static str {
+    tr(
+        english,
+        "点击查看详情或前往发布页",
+        "Click to view release details",
+    )
+}
+
+pub const fn update_hover_restart(english: bool) -> &'static str {
+    tr(
+        english,
+        "点击重启并安装新版本",
+        "Click to restart and install",
+    )
+}
+
+pub const fn update_later(english: bool) -> &'static str {
+    tr(english, "稍后", "Later")
+}
+
+pub const fn update_cancel(english: bool) -> &'static str {
+    tr(english, "取消下载", "Cancel")
+}
+
+pub const fn update_continue_bg(english: bool) -> &'static str {
+    tr(english, "后台继续", "Continue in background")
+}
+
+pub const fn update_download_now(english: bool) -> &'static str {
+    tr(english, "立即下载", "Download")
+}
+
+pub const fn update_restart_install(english: bool) -> &'static str {
+    tr(english, "重启并安装", "Restart & install")
+}
+
+pub const fn update_retry(english: bool) -> &'static str {
+    tr(english, "重试下载", "Retry")
+}
+
+pub const fn update_err_network(english: bool) -> &'static str {
+    tr(
+        english,
+        "下载失败，请检查网络连接后重试。",
+        "Download failed. Check your connection and retry.",
+    )
+}
+
+pub const fn update_err_source(english: bool) -> &'static str {
+    tr(
+        english,
+        "下载地址不在 GitHub 官方发布域名白名单内，已拦截。",
+        "Download URL rejected because it is not an official GitHub host.",
+    )
+}
+
+pub const fn update_err_digest(english: bool) -> &'static str {
+    tr(
+        english,
+        "发布缺少 SHA-256 摘要，无法自动安装。",
+        "Missing SHA-256 digest; automatic install aborted.",
+    )
+}
+
+pub const fn update_err_checksum(english: bool) -> &'static str {
+    tr(
+        english,
+        "安装包 SHA-256 校验不匹配，已丢弃临时文件。",
+        "SHA-256 mismatch; downloaded file was discarded.",
+    )
+}
+
+pub const fn update_err_package(english: bool) -> &'static str {
+    tr(
+        english,
+        "安装包结构无效或包含非预期文件。",
+        "Invalid package structure or unexpected contents.",
+    )
+}
+
+pub const fn update_err_disk(english: bool) -> &'static str {
+    tr(
+        english,
+        "无法写入程序目录 updates 文件夹，请检查权限。",
+        "Could not write to the updates folder. Check permissions.",
+    )
+}
+
+pub const fn update_source_label(english: bool) -> &'static str {
+    tr(english, "更新来源", "Update source")
 }
