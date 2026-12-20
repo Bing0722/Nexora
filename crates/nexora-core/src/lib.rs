@@ -1,6 +1,7 @@
 //! 内置工作站命令、插件注册表与安全自更新协调。UI 只提交意图，本地 IO 与网络更新分别由独立后台线程持有。
 mod registry;
 mod releases;
+mod snapshots;
 mod updater;
 
 pub use async_channel::Receiver;
@@ -10,6 +11,11 @@ pub use registry::{
     ServiceContribution, ServiceRoute, ViewContribution,
 };
 pub use releases::{REPOSITORY, Release, ReleaseInfo, UpdateWorker, Updates, start_updates};
+pub use snapshots::{
+    DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, PackageQueryError, PackageQueryExecutor,
+    PackageQueryResult, PackageSnapshot, PackagesHost, PackagesHostWorker, SnapshotStorageError,
+    start_packages_host,
+};
 use std::{io, thread, time::SystemTime};
 pub use updater::{PendingInstall, UpdateFailure, cleanup_stale_updates};
 
@@ -236,6 +242,10 @@ pub enum Job {
     Check,
     /// 按指定视图代次号加载便携目录 `./views/packages.json` 声明式视图。
     LoadViewSchema(u64),
+    /// 从 `./state.db` 加载最近一次已提交的软件包快照。
+    LoadPackageSnapshot,
+    /// 将指定代次的软件包快照事务性写入 `./state.db`。
+    SavePackageSnapshot(u64),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -275,6 +285,21 @@ pub enum Event {
         raw_json: io::Result<Option<String>>,
         logged: bool,
     },
+    /// 启动时从 `./state.db` 加载缓存软件包快照的回执。
+    PackageSnapshotLoaded {
+        id: u64,
+        at: SystemTime,
+        result: Result<Option<PackageSnapshot>, SnapshotStorageError>,
+        logged: bool,
+    },
+    /// 软件包快照事务性提交结果（成功时携带数据库确认的代次号）。
+    PackageSnapshotSaved {
+        id: u64,
+        generation: u64,
+        at: SystemTime,
+        result: Result<u64, SnapshotStorageError>,
+        logged: bool,
+    },
 }
 
 pub trait Storage: Send + 'static {
@@ -287,11 +312,32 @@ pub trait Storage: Send + 'static {
     fn load_view_schema(&mut self, _view_id: &str) -> io::Result<Option<String>> {
         Ok(None)
     }
+    /// 从 `./state.db` 加载最新可见软件包快照；数据库不存在时返回 `Ok(None)`。
+    fn load_package_snapshot(&mut self) -> Result<Option<PackageSnapshot>, SnapshotStorageError> {
+        Ok(None)
+    }
+    /// 事务性写入软件包快照并在提交成功后返回确认代次号。
+    fn save_package_snapshot(
+        &mut self,
+        _snapshot: &PackageSnapshot,
+    ) -> Result<u64, SnapshotStorageError> {
+        Err(SnapshotStorageError::ReadOnly(
+            "快照持久化未启用".to_owned(),
+        ))
+    }
+    /// 在工作线程排空全部已入队作业后安全关闭底层连接。
+    fn close(&mut self) {}
+}
+
+struct WorkItem {
+    id: u64,
+    job: Job,
+    snapshot: Option<PackageSnapshot>,
 }
 
 pub struct Commands {
     pages: Vec<Page>,
-    queue: Sender<(u64, Job)>,
+    queue: Sender<WorkItem>,
     next: u64,
 }
 
@@ -311,22 +357,39 @@ impl Commands {
         match command {
             Command::Open(page) if self.pages.contains(&page) => Ok(Receipt::Opened(page)),
             Command::Open(_) => Err(Rejected::UnknownPage),
-            Command::Run(job) => {
-                let id = self.next;
-                self.queue.try_send((id, job)).map_err(|err| match err {
-                    TrySendError::Full(_) => Rejected::Busy,
-                    TrySendError::Closed(_) => Rejected::Stopped,
-                })?;
-                self.next += 1;
-                Ok(Receipt::Queued(id))
-            }
+            Command::Run(job) => self.enqueue(job, None),
         }
+    }
+
+    /// 将软件包快照提交给单写入者 IO 线程串行持久化。
+    pub fn save_package_snapshot(
+        &mut self,
+        snapshot: PackageSnapshot,
+    ) -> Result<Receipt, Rejected> {
+        let generation = snapshot.generation;
+        self.enqueue(Job::SavePackageSnapshot(generation), Some(snapshot))
+    }
+
+    fn enqueue(
+        &mut self,
+        job: Job,
+        snapshot: Option<PackageSnapshot>,
+    ) -> Result<Receipt, Rejected> {
+        let id = self.next;
+        self.queue
+            .try_send(WorkItem { id, job, snapshot })
+            .map_err(|err| match err {
+                TrySendError::Full(_) => Rejected::Busy,
+                TrySendError::Closed(_) => Rejected::Stopped,
+            })?;
+        self.next += 1;
+        Ok(Receipt::Queued(id))
     }
 }
 
 /// 入口在 GUI 事件循环返回后调用 shutdown，保存队列不会因窗口关闭而丢失。
 pub struct Worker {
-    queue: Sender<(u64, Job)>,
+    queue: Sender<WorkItem>,
     events: Sender<Event>,
     handle: thread::JoinHandle<()>,
 }
@@ -341,47 +404,82 @@ impl Worker {
 }
 
 pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>, Worker)> {
-    let (queue, jobs) = async_channel::bounded(64);
+    let (queue, jobs) = async_channel::bounded::<WorkItem>(64);
     let (events, receiver) = async_channel::bounded(128);
     let output = events.clone();
     let handle = thread::Builder::new()
         .name("nexora-io".into())
         .spawn(move || {
             let mut current = Preferences::default();
-            while let Ok((id, job)) = jobs.recv_blocking() {
+            while let Ok(item) = jobs.recv_blocking() {
+                let id = item.id;
+                let job = item.job;
                 let _ = output.send_blocking(Event::Started(id, job));
-                if let Job::LoadViewSchema(generation) = job {
-                    let raw_json = storage.load_view_schema("packages");
-                    let at = SystemTime::now();
-                    let logged = storage.record(at, job, raw_json.is_ok()).is_ok();
-                    let _ = output.send_blocking(Event::ViewSchemaLoaded {
-                        id,
-                        generation,
-                        at,
-                        raw_json,
-                        logged,
-                    });
-                    continue;
+                match job {
+                    Job::LoadViewSchema(generation) => {
+                        let raw_json = storage.load_view_schema("packages");
+                        let at = SystemTime::now();
+                        let logged = storage.record(at, job, raw_json.is_ok()).is_ok();
+                        let _ = output.send_blocking(Event::ViewSchemaLoaded {
+                            id,
+                            generation,
+                            at,
+                            raw_json,
+                            logged,
+                        });
+                    }
+                    Job::LoadPackageSnapshot => {
+                        let result = storage.load_package_snapshot();
+                        let at = SystemTime::now();
+                        let logged = storage.record(at, job, result.is_ok()).is_ok();
+                        let _ = output.send_blocking(Event::PackageSnapshotLoaded {
+                            id,
+                            at,
+                            result,
+                            logged,
+                        });
+                    }
+                    Job::SavePackageSnapshot(generation) => {
+                        let result = match item.snapshot.as_ref() {
+                            Some(snapshot) => storage.save_package_snapshot(snapshot),
+                            None => Err(SnapshotStorageError::Validation(
+                                "缺少待保存的快照载荷".to_owned(),
+                            )),
+                        };
+                        let at = SystemTime::now();
+                        let logged = storage.record(at, job, result.is_ok()).is_ok();
+                        let _ = output.send_blocking(Event::PackageSnapshotSaved {
+                            id,
+                            generation,
+                            at,
+                            result,
+                            logged,
+                        });
+                    }
+                    Job::Load | Job::Save(_) | Job::Check => {
+                        let result = match job {
+                            Job::Load => storage.load(),
+                            Job::Save(p) => storage.save(p).map(|_| p),
+                            Job::Check => storage.check().map(|_| current),
+                            _ => unreachable!(),
+                        };
+                        if let Ok(p) = result.as_ref() {
+                            current = *p;
+                        }
+                        let at = SystemTime::now();
+                        let logged = storage.record(at, job, result.is_ok()).is_ok();
+                        let _ = output.send_blocking(Event::Finished {
+                            id,
+                            job,
+                            at,
+                            result,
+                            logged,
+                        });
+                    }
                 }
-                let result = match job {
-                    Job::Load => storage.load(),
-                    Job::Save(p) => storage.save(p).map(|_| p),
-                    Job::Check => storage.check().map(|_| current),
-                    Job::LoadViewSchema(_) => unreachable!(),
-                };
-                if let Ok(p) = result.as_ref() {
-                    current = *p;
-                }
-                let at = SystemTime::now();
-                let logged = storage.record(at, job, result.is_ok()).is_ok();
-                let _ = output.send_blocking(Event::Finished {
-                    id,
-                    job,
-                    at,
-                    result,
-                    logged,
-                });
             }
+            // 所有已受理事务排空完成后再安全收尾并关闭底层连接。
+            storage.close();
         })?;
     let mut commands = Commands {
         pages: Vec::new(),

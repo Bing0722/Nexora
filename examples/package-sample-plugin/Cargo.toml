@@ -9,6 +9,8 @@ nexora-sdk.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+nexora-core.workspace = true
+nexora-host.workspace = true
 nexora-protocol.workspace = true
 nexora-runtime.workspace = true
 nexora-runtime-process.workspace = true

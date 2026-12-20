@@ -6,4 +6,6 @@ publish.workspace = true
 
 [dependencies]
 nexora-core.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
 toml.workspace = true

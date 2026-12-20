@@ -1530,6 +1530,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
+
+[[package]]
+name = "fallible-streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3809,6 +3821,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "libsqlite3-sys"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
 name = "linebender_resource_handle"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4197,16 +4220,26 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexora"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nexora-core",
+ "nexora-host",
+ "nexora-plugin-environment",
+ "nexora-plugin-packages",
+ "nexora-plugin-runtime",
+ "nexora-protocol",
+ "nexora-provider-npm",
+ "nexora-runtime-builtin",
+ "nexora-runtime-process",
  "nexora-storage",
  "nexora-ui",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
 name = "nexora-cli"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nexora-core",
  "nexora-host",
@@ -4225,7 +4258,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-core"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "async-channel",
  "crc32fast",
@@ -4241,7 +4274,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-host"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nexora-core",
  "nexora-protocol",
@@ -4254,7 +4287,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-plugin-environment"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nexora-sdk",
  "serde_json",
@@ -4262,7 +4295,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-plugin-packages"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nexora-core",
  "nexora-host",
@@ -4278,7 +4311,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-plugin-runtime"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nexora-sdk",
  "serde_json",
@@ -4286,7 +4319,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-protocol"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "semver",
  "serde",
@@ -4295,7 +4328,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-provider-npm"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nexora-sdk",
  "serde_json",
@@ -4303,14 +4336,14 @@ dependencies = [
 
 [[package]]
 name = "nexora-runtime"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nexora-protocol",
 ]
 
 [[package]]
 name = "nexora-runtime-builtin"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nexora-core",
  "nexora-protocol",
@@ -4322,7 +4355,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-runtime-process"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nexora-protocol",
  "nexora-runtime",
@@ -4333,7 +4366,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-sdk"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nexora-protocol",
  "nexora-ui-schema",
@@ -4343,15 +4376,17 @@ dependencies = [
 
 [[package]]
 name = "nexora-storage"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nexora-core",
+ "rusqlite",
+ "serde_json",
  "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
 name = "nexora-ui"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "gpui-kit",
  "nexora-core",
@@ -4361,7 +4396,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-ui-schema"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "serde",
  "serde_json",
@@ -5023,8 +5058,10 @@ dependencies = [
 
 [[package]]
 name = "package-sample-plugin"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
+ "nexora-core",
+ "nexora-host",
  "nexora-protocol",
  "nexora-runtime",
  "nexora-runtime-process",
@@ -5960,6 +5997,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "rusqlite"
+version = "0.44.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
+dependencies = [
+ "bitflags 2.13.2",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "libsqlite3-sys",
+ "smallvec",
 ]
 
 [[package]]

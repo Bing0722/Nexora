@@ -1,5 +1,11 @@
 //! 轻量版仅访问程序目录。由内核的串行工作线程独占此适配器。
-use nexora_core::{BackdropStyle, Job, Preferences, Storage, ThemePreset, ToastPlacement};
+mod state_db;
+
+use nexora_core::{
+    BackdropStyle, DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, Job, PackageSnapshot,
+    Preferences, SnapshotStorageError, Storage, ThemePreset, ToastPlacement,
+};
+pub use state_db::STATE_DB_SCHEMA_VERSION;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -10,6 +16,7 @@ use std::{
 pub struct Portable {
     root: PathBuf,
     loaded: Option<String>,
+    state_db: state_db::StateDb,
 }
 
 fn invalid() -> io::Error {
@@ -80,7 +87,7 @@ fn parse(text: &str) -> io::Result<Preferences> {
 }
 
 // 拒绝已有链接及 Windows 目录联接，避免把配置或日志写到其他位置。
-fn local(path: &Path) -> io::Result<()> {
+pub(crate) fn local(path: &Path) -> io::Result<()> {
     match path.symlink_metadata() {
         Ok(meta) => {
             #[cfg(windows)]
@@ -106,7 +113,12 @@ impl Portable {
         if !root.pop() {
             return Err(invalid());
         }
-        Ok(Self { root, loaded: None })
+        let state_db = state_db::StateDb::new(root.clone());
+        Ok(Self {
+            root,
+            loaded: None,
+            state_db,
+        })
     }
     /// 返回可执行文件所在便携数据根目录，供入口定位 `./updates` 与清理残留。
     pub fn root(&self) -> &Path {
@@ -212,6 +224,8 @@ impl Storage for Portable {
             Job::Save(_) => "settings.save",
             Job::Check => "portable.check",
             Job::LoadViewSchema(_) => "view.schema.load",
+            Job::LoadPackageSnapshot => "snapshot.load",
+            Job::SavePackageSnapshot(_) => "snapshot.save",
         };
         let status = if success { "ok" } else { "failed" };
         writeln!(out, "{ms} {op} {status}")
@@ -243,6 +257,19 @@ impl Storage for Portable {
             Err(e) => Err(e),
         }
     }
+    fn load_package_snapshot(&mut self) -> Result<Option<PackageSnapshot>, SnapshotStorageError> {
+        self.state_db
+            .load_active_snapshot(DEFAULT_PACKAGES_SOURCE, DEFAULT_PACKAGES_SCOPE)
+    }
+    fn save_package_snapshot(
+        &mut self,
+        snapshot: &PackageSnapshot,
+    ) -> Result<u64, SnapshotStorageError> {
+        self.state_db.save_snapshot(snapshot)
+    }
+    fn close(&mut self) {
+        self.state_db.close();
+    }
 }
 
 #[cfg(test)]
@@ -253,7 +280,12 @@ mod tests {
         fn new(name: &str) -> Self {
             let root = std::env::temp_dir().join(format!("nexora-{}-{name}", std::process::id()));
             fs::create_dir(&root).unwrap();
-            Self(Portable { root, loaded: None })
+            let state_db = state_db::StateDb::new(root.clone());
+            Self(Portable {
+                root,
+                loaded: None,
+                state_db,
+            })
         }
     }
     impl Drop for Fixture {

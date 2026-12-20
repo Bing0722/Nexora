@@ -8,3 +8,13 @@ publish.workspace = true
 nexora-ui.workspace = true
 nexora-core.workspace = true
 nexora-storage.workspace = true
+nexora-host.workspace = true
+nexora-protocol.workspace = true
+nexora-runtime-builtin.workspace = true
+nexora-runtime-process.workspace = true
+nexora-plugin-environment.workspace = true
+nexora-plugin-runtime.workspace = true
+nexora-provider-npm.workspace = true
+nexora-plugin-packages.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync"] }

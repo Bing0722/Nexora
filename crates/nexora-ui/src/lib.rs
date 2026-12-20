@@ -14,8 +14,8 @@ use gpui_kit::{
     *,
 };
 use nexora_core::{
-    Command, Commands, Event, Job, Page, Preferences, Receipt, Receiver, Release, ThemePreset,
-    Updates,
+    Command, Commands, Event, Job, PackageQueryResult, PackagesHost, Page, Preferences, Receipt,
+    Receiver, Release, ThemePreset, Updates,
 };
 use settings::SettingsSection;
 use std::{
@@ -42,6 +42,8 @@ pub fn run(
     events: Receiver<Event>,
     updates: Updates,
     update_events: Receiver<()>,
+    packages_host: PackagesHost,
+    packages_events: Receiver<PackageQueryResult>,
 ) {
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
@@ -70,7 +72,18 @@ pub fn run(
         };
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("Nexora");
-            cx.new(|cx| Workstation::new(commands, events, updates, update_events, window, cx))
+            cx.new(|cx| {
+                Workstation::new(
+                    commands,
+                    events,
+                    updates,
+                    update_events,
+                    packages_host,
+                    packages_events,
+                    window,
+                    cx,
+                )
+            })
         });
         cx.spawn(async move |cx| {
             if let Err(error) = opening.await {
@@ -93,6 +106,7 @@ struct Entry {
 struct Workstation {
     commands: Commands,
     updates: Updates,
+    packages_host: PackagesHost,
     release: Release,
     manual_update_check: bool,
     focus: FocusHandle,
@@ -118,14 +132,18 @@ struct Workstation {
     history: VecDeque<Entry>,
     _events: Task<()>,
     _update_events: Task<()>,
+    _packages_events: Task<()>,
 }
 
 impl Workstation {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         commands: Commands,
         events: Receiver<Event>,
         updates: Updates,
         update_events: Receiver<()>,
+        packages_host: PackagesHost,
+        packages_events: Receiver<PackageQueryResult>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -157,6 +175,26 @@ impl Workstation {
                 }
             }
         });
+        let packages_window = window.window_handle();
+        let packages_listener = cx.spawn(async move |this, cx| {
+            while let Ok(result) = packages_events.recv().await {
+                let updated = packages_window
+                    .update(cx, |_, w, cx| {
+                        this.update(cx, |this, cx| this.receive_packages(result, w, cx))
+                    })
+                    .and_then(|res| res);
+                if updated.is_err() {
+                    break;
+                }
+            }
+            // 宿主通道意外断开时仅在 UI 上显式标记，绝不冻结主窗口。
+            let _ = packages_window.update(cx, |_, _, cx| {
+                this.update(cx, |this, cx| {
+                    this.packages.mark_host_disconnected();
+                    cx.notify();
+                })
+            });
+        });
         // 当处于「跟随系统」主题时，系统深浅切换后立即重新派生主题令牌。
         cx.observe_window_appearance(window, |this, w, cx| {
             if this.prefs.theme == ThemePreset::System {
@@ -170,6 +208,7 @@ impl Workstation {
         let mut this = Self {
             commands,
             updates,
+            packages_host,
             release: initial_release,
             manual_update_check: false,
             focus,
@@ -195,6 +234,7 @@ impl Workstation {
             history: VecDeque::new(),
             _events: listener,
             _update_events: update_listener,
+            _packages_events: packages_listener,
         };
         theme::sync(&this.prefs, window, cx);
         this.send(Command::Run(Job::Load), window, cx);
@@ -305,6 +345,7 @@ impl Workstation {
                             }
                         }
                         self.refresh_packages_schema(false, window, cx);
+                        self.send(Command::Run(Job::LoadPackageSnapshot), window, cx);
                         if self.prefs.auto_check_updates {
                             self.updates.check(self.prefs.auto_download_updates);
                         }
@@ -396,6 +437,101 @@ impl Workstation {
                 });
                 self.history.truncate(50);
             }
+            Event::PackageSnapshotLoaded {
+                id,
+                at,
+                result,
+                logged,
+            } => {
+                self.active = None;
+                self.log_error = !logged;
+                let en = self.prefs.english;
+                let s = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                let time = format!("{:02}:{:02}:{:02}", s / 3600 % 24, s / 60 % 60, s % 60);
+                let success = result.is_ok();
+                self.packages.apply_loaded_snapshot(result, en, cx);
+                self.history.push_front(Entry {
+                    id,
+                    job: Job::LoadPackageSnapshot,
+                    time,
+                    success,
+                    logged,
+                });
+                self.history.truncate(50);
+            }
+            Event::PackageSnapshotSaved {
+                id,
+                generation,
+                at,
+                result,
+                logged,
+            } => {
+                self.active = None;
+                self.log_error = !logged;
+                let en = self.prefs.english;
+                let s = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                let time = format!("{:02}:{:02}:{:02}", s / 3600 % 24, s / 60 % 60, s % 60);
+                let success = result.is_ok();
+                self.packages.apply_saved_snapshot(generation, result);
+                if !success {
+                    toast::push(
+                        window,
+                        cx,
+                        toast::ToastKind::Warning,
+                        self.prefs.toast_placement,
+                        copy::page_title(Page::Packages, en),
+                        copy::snapshot_storage_error_prefix(en),
+                    );
+                }
+                self.history.push_front(Entry {
+                    id,
+                    job: Job::SavePackageSnapshot(generation),
+                    time,
+                    success,
+                    logged,
+                });
+                self.history.truncate(50);
+            }
+        }
+        cx.notify();
+    }
+
+    fn receive_packages(
+        &mut self,
+        result: PackageQueryResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let en = self.prefs.english;
+        let was_manual = self.packages.manual_query;
+        match self.packages.apply_live_query_result(result, en, cx) {
+            Some(Ok(snapshot)) => {
+                if self.commands.save_package_snapshot(snapshot).is_err() {
+                    self.packages
+                        .set_storage_error(copy::err_rejected(en).to_owned());
+                }
+                if was_manual {
+                    toast::push(
+                        window,
+                        cx,
+                        toast::ToastKind::Success,
+                        self.prefs.toast_placement,
+                        copy::page_title(Page::Packages, en),
+                        copy::packages_refreshed_ok(en),
+                    );
+                }
+            }
+            Some(Err(_)) if was_manual => {
+                toast::push(
+                    window,
+                    cx,
+                    toast::ToastKind::Error,
+                    self.prefs.toast_placement,
+                    copy::page_title(Page::Packages, en),
+                    copy::packages_query_failed(en),
+                );
+            }
+            Some(Err(_)) | None => {}
         }
         cx.notify();
     }

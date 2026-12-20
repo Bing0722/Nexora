@@ -12,7 +12,7 @@ use nexora_protocol::{
     Request, Response, ResponseId, RpcError, ServiceInvokeParams, UI_SCHEMA_VERSION,
     ViewRenderParams,
 };
-use nexora_runtime::{LaunchSpec, PluginRuntime, RuntimeError, RuntimeEvent, RuntimeSession};
+pub use nexora_runtime::{LaunchSpec, PluginRuntime, RuntimeError, RuntimeEvent, RuntimeSession};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -118,6 +118,7 @@ enum SessionCmd {
 
 struct ActiveSession {
     session_id: String,
+    pid: Option<u32>,
     cmd_tx: mpsc::Sender<SessionCmd>,
 }
 
@@ -403,43 +404,100 @@ impl PluginHost {
         Ok(())
     }
 
-    /// 停止受理新请求并优雅回收全部活跃插件会话。
+    /// 返回当前仍由宿主托管的活跃子进程 PID 列表（供关停与零残留测试校验）。
+    pub fn active_process_ids(&self) -> Vec<u32> {
+        let Ok(slots) = self.inner.slots.lock() else {
+            return Vec::new();
+        };
+        slots
+            .values()
+            .filter_map(|slot| slot.active.as_ref().and_then(|s| s.pid))
+            .collect()
+    }
+
+    /// 停止受理新请求并有界并发回收全部活跃及启动中插件会话。
     pub async fn shutdown_all(&self, grace: Duration) {
         self.inner.shutting_down.store(true, Ordering::Release);
-        let sessions: Vec<(String, Arc<ActiveSession>)> = {
+        let deadline = Instant::now() + grace;
+
+        let (sessions, starting): (Vec<(String, Arc<ActiveSession>)>, Vec<StartReceiver>) = {
             let Ok(mut slots) = self.inner.slots.lock() else {
                 return;
             };
-            slots
-                .iter_mut()
-                .filter_map(|(id, slot)| {
-                    slot.state = PluginLifecycleState::Deactivating;
-                    slot.starting = None;
-                    slot.active.take().map(|s| (id.clone(), s))
-                })
-                .collect()
+            let mut active_list = Vec::new();
+            let mut starting_list = Vec::new();
+            for (id, slot) in slots.iter_mut() {
+                slot.state = PluginLifecycleState::Deactivating;
+                if let Some(rx) = slot.starting.take() {
+                    starting_list.push(rx);
+                }
+                if let Some(session) = slot.active.take() {
+                    active_list.push((id.clone(), session));
+                }
+            }
+            (active_list, starting_list)
         };
 
+        // 并发关停所有活跃会话并共享同一截止期限，防止慢插件将总退出耗时成倍放大。
+        let mut join_set = tokio::task::JoinSet::new();
         for (id, session) in sessions {
-            let _ = session
-                .call(
-                    METHOD_PLUGIN_DEACTIVATE,
-                    serde_json::to_value(DeactivateParams::default()).unwrap_or(Value::Null),
-                    grace,
-                )
-                .await;
-            let _ = session
-                .call(
-                    METHOD_PLUGIN_SHUTDOWN,
-                    serde_json::to_value(EmptyObject {}).unwrap_or(Value::Null),
-                    grace,
-                )
-                .await;
-            session.shutdown(grace).await;
-            if let Ok(mut slots) = self.inner.slots.lock()
-                && let Some(slot) = slots.get_mut(&id)
-            {
-                slot.state = PluginLifecycleState::Stopped;
+            let host = self.clone();
+            join_set.spawn(async move {
+                let rpc_grace = remaining(deadline).min(grace / 2);
+                if !rpc_grace.is_zero() {
+                    let _ = session
+                        .call(
+                            METHOD_PLUGIN_DEACTIVATE,
+                            serde_json::to_value(DeactivateParams::default())
+                                .unwrap_or(Value::Null),
+                            rpc_grace,
+                        )
+                        .await;
+                    let shutdown_rpc = remaining(deadline).min(rpc_grace);
+                    if !shutdown_rpc.is_zero() {
+                        let _ = session
+                            .call(
+                                METHOD_PLUGIN_SHUTDOWN,
+                                serde_json::to_value(EmptyObject {}).unwrap_or(Value::Null),
+                                shutdown_rpc,
+                            )
+                            .await;
+                    }
+                }
+                session.shutdown(remaining(deadline)).await;
+                if let Ok(mut slots) = host.inner.slots.lock()
+                    && let Some(slot) = slots.get_mut(&id)
+                {
+                    slot.state = PluginLifecycleState::Stopped;
+                }
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+
+        // 等待已发起的启动任务收敛，确保关停期间刚拉起的子进程也被回收完毕。
+        for mut rx in starting {
+            let rem = remaining(deadline).max(Duration::from_millis(100));
+            let wait_res = tokio::time::timeout(rem, async {
+                loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res;
+                    }
+                    if rx.changed().await.is_err() {
+                        return Err(HostError::ShuttingDown);
+                    }
+                }
+            })
+            .await;
+            if let Ok(Ok(late_session)) = wait_res {
+                late_session.shutdown(Duration::from_millis(200)).await;
+            }
+        }
+
+        if let Ok(mut slots) = self.inner.slots.lock() {
+            for slot in slots.values_mut() {
+                if matches!(slot.state, PluginLifecycleState::Deactivating) {
+                    slot.state = PluginLifecycleState::Stopped;
+                }
             }
         }
     }
@@ -492,15 +550,36 @@ impl PluginHost {
                     };
                     let final_result = match result {
                         Ok(session_wrap) => {
-                            if let Ok(mut slots) = host.inner.slots.lock()
-                                && let Some(slot) = slots.get_mut(&target_id)
-                            {
-                                slot.state = PluginLifecycleState::Active;
-                                slot.activation_count = slot.activation_count.saturating_add(1);
-                                slot.active = Some(Arc::clone(&session_wrap.active));
-                                slot.starting = None;
+                            let late_shutdown = if let Ok(mut slots) = host.inner.slots.lock() {
+                                if host.inner.shutting_down.load(Ordering::Acquire) {
+                                    if let Some(slot) = slots.get_mut(&target_id) {
+                                        slot.state = PluginLifecycleState::Stopped;
+                                        slot.active = None;
+                                        slot.starting = None;
+                                    }
+                                    true
+                                } else {
+                                    if let Some(slot) = slots.get_mut(&target_id) {
+                                        slot.state = PluginLifecycleState::Active;
+                                        slot.activation_count =
+                                            slot.activation_count.saturating_add(1);
+                                        slot.active = Some(Arc::clone(&session_wrap.active));
+                                        slot.starting = None;
+                                    }
+                                    false
+                                }
+                            } else {
+                                host.inner.shutting_down.load(Ordering::Acquire)
+                            };
+                            if late_shutdown {
+                                session_wrap
+                                    .active
+                                    .shutdown(Duration::from_millis(500))
+                                    .await;
+                                Err(HostError::ShuttingDown)
+                            } else {
+                                Ok(session_wrap.active)
                             }
-                            Ok(session_wrap.active)
                         }
                         Err((err, _)) => {
                             if let Ok(mut slots) = host.inner.slots.lock()
@@ -579,9 +658,11 @@ impl PluginHost {
             .await
             .map_err(|err| (HostError::Runtime(err), plugin_id.clone()))?;
 
+        let pid = runtime_session.process_id();
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let active = Arc::new(ActiveSession {
             session_id: session_id.clone(),
+            pid,
             cmd_tx: cmd_tx.clone(),
         });
 

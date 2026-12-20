@@ -30,6 +30,8 @@ pub const fn job_label(job: Job, english: bool) -> &'static str {
         Job::Check => tr(english, "检查便携目录", "Check portable folder"),
         Job::Save(_) => tr(english, "保存偏好设置", "Save preferences"),
         Job::LoadViewSchema(_) => tr(english, "刷新软件包视图", "Reload packages view"),
+        Job::LoadPackageSnapshot => tr(english, "读取缓存快照", "Load cached snapshot"),
+        Job::SavePackageSnapshot(_) => tr(english, "保存软件包快照", "Save package snapshot"),
     }
 }
 
@@ -39,6 +41,8 @@ pub const fn job_code(job: Job) -> &'static str {
         Job::Check => "portable.check",
         Job::Save(_) => "settings.save",
         Job::LoadViewSchema(_) => "view.schema.load",
+        Job::LoadPackageSnapshot => "snapshot.load",
+        Job::SavePackageSnapshot(_) => "snapshot.save",
     }
 }
 
@@ -120,14 +124,6 @@ pub const fn schema_source_file(english: bool) -> &'static str {
     tr(english, "views/packages.json", "views/packages.json")
 }
 
-pub const fn packages_preview_note(english: bool) -> &'static str {
-    tr(
-        english,
-        "动态表格预览：编辑程序目录下 views/packages.json 并点击刷新即可变更列定义，当前展示两行固定示例数据。",
-        "Dynamic table preview: edit views/packages.json beside the executable and refresh to change columns. Currently showing two fixed sample rows.",
-    )
-}
-
 pub const fn schema_invalid_title(english: bool) -> &'static str {
     tr(
         english,
@@ -182,6 +178,70 @@ pub fn schema_columns_count(count: usize, english: bool) -> String {
 
 pub const fn schema_reloaded_ok(english: bool) -> &'static str {
     tr(english, "视图 Schema 已刷新。", "View schema reloaded.")
+}
+
+pub const fn data_origin_sample(english: bool) -> &'static str {
+    tr(english, "示例数据", "Sample data")
+}
+
+pub const fn data_origin_cached(english: bool) -> &'static str {
+    tr(english, "缓存快照", "Cached snapshot")
+}
+
+pub const fn data_origin_live_saving(english: bool) -> &'static str {
+    tr(english, "实时采集（保存中…）", "Live scan (saving…)")
+}
+
+pub const fn data_origin_live_saved(english: bool) -> &'static str {
+    tr(english, "实时已保存", "Live & saved")
+}
+
+pub const fn packages_query_busy(english: bool) -> &'static str {
+    tr(
+        english,
+        "采集队列繁忙，请稍后重试。",
+        "Scan queue is busy; try again.",
+    )
+}
+
+pub const fn packages_query_failed(english: bool) -> &'static str {
+    tr(
+        english,
+        "实时采集失败，已保留当前显示结果。",
+        "Live scan failed; keeping previous results.",
+    )
+}
+
+pub const fn packages_host_disconnected(english: bool) -> &'static str {
+    tr(
+        english,
+        "插件宿主已断开，界面保持可用，可稍后重启。",
+        "Plugin host disconnected; UI remains responsive.",
+    )
+}
+
+pub const fn snapshot_storage_error_prefix(english: bool) -> &'static str {
+    tr(english, "快照存储异常", "Snapshot storage issue")
+}
+
+pub const fn packages_refreshed_ok(english: bool) -> &'static str {
+    tr(english, "软件包快照已更新。", "Package snapshot updated.")
+}
+
+pub const fn orphan_prefix_warning(english: bool) -> &'static str {
+    tr(
+        english,
+        "检测到未匹配 Node.js 运行时的孤儿 npm 前缀，相关条目已标为未知。",
+        "Detected orphan npm prefix without matching Node.js runtime; marked as Unknown.",
+    )
+}
+
+pub const fn packages_query_note(english: bool) -> &'static str {
+    tr(
+        english,
+        "点击刷新可同步重载 views/packages.json 并经插件宿主只读采集 npm 全局包；结果会写入 state.db 供下次启动恢复。",
+        "Refresh reloads views/packages.json and scans global npm packages read-only via the plugin host, persisting snapshots to state.db.",
+    )
 }
 
 pub const fn portable_edition(english: bool) -> &'static str {

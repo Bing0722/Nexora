@@ -18,7 +18,9 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use nexora_core::{Command, Job};
+use nexora_core::{
+    Command, Job, PackageQueryError, PackageQueryResult, PackageSnapshot, SnapshotStorageError,
+};
 use nexora_ui_schema::{
     PageSchema, SchemaLimits, TableColumn, TableNode, TableRow, UiNode, ValidationError,
     ValidationErrorKind, default_packages_allowlist, default_packages_sample_data_json,
@@ -30,6 +32,21 @@ use nexora_ui_schema::{
 pub(super) enum SchemaSource {
     BuiltinSample,
     ExternalFile,
+}
+
+/// 软件包表格数据的当前来源与落盘状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DataOrigin {
+    SampleFallback,
+    CachedSnapshot {
+        generation: u64,
+        collected_at: String,
+    },
+    LiveSnapshot {
+        generation: u64,
+        collected_at: String,
+        persisted: bool,
+    },
 }
 
 /// 驱动 GPUI Kit `DataTable` 的动态列与行代理。
@@ -167,14 +184,21 @@ impl TableDelegate for DynamicTableDelegate {
 pub(super) struct PackagesSchemaState {
     pub(super) table_state: Entity<TableState<DynamicTableDelegate>>,
     pub(super) source: SchemaSource,
+    pub(super) origin: DataOrigin,
     pub(super) generation: u64,
+    pub(super) data_generation: u64,
     pub(super) loading: bool,
+    pub(super) querying: bool,
     pub(super) manual_refresh: bool,
+    pub(super) manual_query: bool,
     pub(super) page: Result<PageSchema, ValidationError>,
-    pub(super) sample_rows: Vec<TableRow>,
+    pub(super) data_rows: Vec<TableRow>,
     pub(super) warnings: Vec<String>,
     pub(super) last_updated: Option<String>,
     pub(super) io_error: Option<String>,
+    pub(super) query_error: Option<String>,
+    pub(super) storage_error: Option<String>,
+    pub(super) host_disconnected: bool,
     pub(super) selected_row_id: Option<String>,
     _table_sub: Subscription,
 }
@@ -199,12 +223,12 @@ impl PackagesSchemaState {
             .ok()
             .and_then(first_table_columns)
             .unwrap_or_default();
-        let sample_rows = data.rows;
+        let data_rows = data.rows;
         let warnings = data.warnings;
 
         let delegate = DynamicTableDelegate::new(
             initial_cols,
-            sample_rows.clone(),
+            data_rows.clone(),
             SharedString::from(copy::unknown_value(false)),
         );
         let table_state = cx.new(|cx| {
@@ -228,14 +252,21 @@ impl PackagesSchemaState {
         Self {
             table_state,
             source: SchemaSource::BuiltinSample,
+            origin: DataOrigin::SampleFallback,
             generation: 0,
+            data_generation: 0,
             loading: false,
+            querying: false,
             manual_refresh: false,
+            manual_query: false,
             page,
-            sample_rows,
+            data_rows,
             warnings,
             last_updated: None,
             io_error: None,
+            query_error: None,
+            storage_error: None,
+            host_disconnected: false,
             selected_row_id: None,
             _table_sub: table_sub,
         }
@@ -246,6 +277,11 @@ impl PackagesSchemaState {
         self.generation
     }
 
+    pub(super) fn next_data_generation(&mut self) -> u64 {
+        self.data_generation = self.data_generation.wrapping_add(1);
+        self.data_generation
+    }
+
     pub(super) fn sync_locale(&mut self, english: bool, cx: &mut Context<Workstation>) {
         let unknown = SharedString::from(copy::unknown_value(english));
         let cols = self
@@ -254,9 +290,138 @@ impl PackagesSchemaState {
             .ok()
             .and_then(first_table_columns)
             .unwrap_or_default();
-        let rows = self.sample_rows.clone();
+        let rows = self.data_rows.clone();
         let selected = self.selected_row_id.clone();
         self.update_table(cols, rows, unknown, selected.as_deref(), cx);
+    }
+
+    pub(super) fn mark_host_disconnected(&mut self) {
+        self.host_disconnected = true;
+        self.querying = false;
+    }
+
+    pub(super) fn set_storage_error(&mut self, detail: String) {
+        self.storage_error = Some(detail);
+    }
+
+    /// 将启动时读取到的 SQLite 缓存快照应用到表格（保留选中领域 ID，不抢焦点）。
+    pub(super) fn apply_loaded_snapshot(
+        &mut self,
+        result: Result<Option<PackageSnapshot>, SnapshotStorageError>,
+        english: bool,
+        cx: &mut Context<Workstation>,
+    ) {
+        match result {
+            Ok(Some(snapshot)) => {
+                self.storage_error = None;
+                let parsed = match parse_table_data(&snapshot.to_table_payload_json()) {
+                    Ok(page) => page,
+                    Err(err) => {
+                        self.storage_error = Some(err.message);
+                        return;
+                    }
+                };
+                let collected_at = format_utc_hms(snapshot.collected_at_ms);
+                let cols = self
+                    .page
+                    .as_ref()
+                    .ok()
+                    .and_then(first_table_columns)
+                    .unwrap_or_default();
+                let selected = self.selected_row_id.clone();
+                let unknown = SharedString::from(copy::unknown_value(english));
+                self.data_rows = parsed.rows.clone();
+                self.warnings = parsed.warnings;
+                self.last_updated = Some(collected_at.clone());
+                self.origin = DataOrigin::CachedSnapshot {
+                    generation: snapshot.generation,
+                    collected_at,
+                };
+                self.update_table(cols, parsed.rows, unknown, selected.as_deref(), cx);
+            }
+            Ok(None) => {
+                self.storage_error = None;
+            }
+            Err(err) => {
+                self.storage_error = Some(err.to_string());
+            }
+        }
+    }
+
+    /// 处理后台宿主返回的实时采集结果，丢弃过期代次并保持旧快照不闪烁。
+    pub(super) fn apply_live_query_result(
+        &mut self,
+        result: PackageQueryResult,
+        english: bool,
+        cx: &mut Context<Workstation>,
+    ) -> Option<Result<PackageSnapshot, PackageQueryError>> {
+        if result.generation < self.data_generation {
+            return None;
+        }
+        self.querying = false;
+        self.manual_query = false;
+        match result.payload {
+            Ok(snapshot) => {
+                let parsed = match parse_table_data(&snapshot.to_table_payload_json()) {
+                    Ok(page) => page,
+                    Err(err) => {
+                        self.query_error = Some(err.message.clone());
+                        return Some(Err(PackageQueryError::Failed(err.message)));
+                    }
+                };
+                self.query_error = None;
+                let collected_at = format_utc_hms(snapshot.collected_at_ms);
+                let cols = self
+                    .page
+                    .as_ref()
+                    .ok()
+                    .and_then(first_table_columns)
+                    .unwrap_or_default();
+                let selected = self.selected_row_id.clone();
+                let unknown = SharedString::from(copy::unknown_value(english));
+                self.data_rows = parsed.rows.clone();
+                self.warnings = parsed.warnings;
+                self.last_updated = Some(collected_at.clone());
+                self.origin = DataOrigin::LiveSnapshot {
+                    generation: snapshot.generation,
+                    collected_at,
+                    persisted: false,
+                };
+                self.update_table(cols, parsed.rows, unknown, selected.as_deref(), cx);
+                Some(Ok(snapshot))
+            }
+            Err(err) => {
+                // 实时采集失败时保留上次缓存/实时快照，仅报告错误原因。
+                self.query_error = Some(err.to_string());
+                Some(Err(err))
+            }
+        }
+    }
+
+    /// 处理 SQLite 快照提交回执；仅在事务提交成功后标记为已落盘。
+    pub(super) fn apply_saved_snapshot(
+        &mut self,
+        request_generation: u64,
+        result: Result<u64, SnapshotStorageError>,
+    ) {
+        match result {
+            Ok(committed_gen) => {
+                self.storage_error = None;
+                if let DataOrigin::LiveSnapshot {
+                    generation,
+                    persisted,
+                    ..
+                } = &mut self.origin
+                    && *generation == request_generation
+                {
+                    *generation = committed_gen;
+                    *persisted = true;
+                }
+            }
+            Err(err) => {
+                self.storage_error = Some(err.to_string());
+            }
+        }
     }
 
     /// 处理后台线程返回的新 Schema 文本，丢弃旧代次并仅在当前视图隔离校验错误。
@@ -296,7 +461,7 @@ impl PackagesSchemaState {
                 match validated {
                     Ok(schema) => {
                         let cols = first_table_columns(&schema).unwrap_or_default();
-                        let rows = self.sample_rows.clone();
+                        let rows = self.data_rows.clone();
                         let selected = self.selected_row_id.clone();
                         let unknown = SharedString::from(copy::unknown_value(english));
                         self.update_table(cols, rows, unknown, selected.as_deref(), cx);
@@ -320,7 +485,7 @@ impl PackagesSchemaState {
                 );
                 if let Ok(ref schema) = validated {
                     let cols = first_table_columns(schema).unwrap_or_default();
-                    let rows = self.sample_rows.clone();
+                    let rows = self.data_rows.clone();
                     let selected = self.selected_row_id.clone();
                     let unknown = SharedString::from(copy::unknown_value(english));
                     self.update_table(cols, rows, unknown, selected.as_deref(), cx);
@@ -375,6 +540,11 @@ fn first_table_columns(page: &PageSchema) -> Option<Vec<TableColumn>> {
     None
 }
 
+fn format_utc_hms(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{:02}:{:02}:{:02}", s / 3600 % 24, s / 60 % 60, s % 60)
+}
+
 impl Workstation {
     pub(super) fn refresh_packages_schema(
         &mut self,
@@ -386,6 +556,56 @@ impl Workstation {
         self.packages.loading = true;
         self.packages.manual_refresh = manual;
         self.send(Command::Run(Job::LoadViewSchema(generation)), window, cx);
+    }
+
+    pub(super) fn refresh_packages_all(
+        &mut self,
+        manual: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_packages_schema(manual, window, cx);
+        let data_gen = self.packages.next_data_generation();
+        self.packages.querying = true;
+        self.packages.manual_query = manual;
+        match self.packages_host.request_refresh(data_gen) {
+            Ok(()) => {}
+            Err(PackageQueryError::Busy) => {
+                self.packages.querying = false;
+                self.packages.manual_query = false;
+                let msg = copy::packages_query_busy(self.prefs.english);
+                self.packages.query_error = Some(msg.to_owned());
+                if manual {
+                    crate::toast::push(
+                        window,
+                        cx,
+                        crate::toast::ToastKind::Warning,
+                        self.prefs.toast_placement,
+                        copy::page_title(nexora_core::Page::Packages, self.prefs.english),
+                        msg,
+                    );
+                }
+            }
+            Err(err) => {
+                self.packages.querying = false;
+                self.packages.manual_query = false;
+                self.packages.query_error = Some(err.to_string());
+                if matches!(err, PackageQueryError::ShuttingDown) {
+                    self.packages.mark_host_disconnected();
+                }
+                if manual {
+                    crate::toast::push(
+                        window,
+                        cx,
+                        crate::toast::ToastKind::Error,
+                        self.prefs.toast_placement,
+                        copy::page_title(nexora_core::Page::Packages, self.prefs.english),
+                        copy::packages_query_failed(self.prefs.english),
+                    );
+                }
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn packages_page(&self, cx: &Context<Self>) -> Div {
@@ -400,6 +620,16 @@ impl Workstation {
         let (source_label, source_tone) = match state.source {
             SchemaSource::BuiltinSample => (copy::schema_source_builtin(en), kit::Tone::Info),
             SchemaSource::ExternalFile => (copy::schema_source_file(en), kit::Tone::Success),
+        };
+        let (origin_label, origin_tone) = match &state.origin {
+            DataOrigin::SampleFallback => (copy::data_origin_sample(en), kit::Tone::Info),
+            DataOrigin::CachedSnapshot { .. } => (copy::data_origin_cached(en), kit::Tone::Warning),
+            DataOrigin::LiveSnapshot {
+                persisted: false, ..
+            } => (copy::data_origin_live_saving(en), kit::Tone::Info),
+            DataOrigin::LiveSnapshot {
+                persisted: true, ..
+            } => (copy::data_origin_live_saved(en), kit::Tone::Success),
         };
 
         let header = kit::surface_card(cx)
@@ -426,6 +656,10 @@ impl Workstation {
                             .child(
                                 kit::StatusPill::new("packages-source-pill", source_label)
                                     .tone(source_tone),
+                            )
+                            .child(
+                                kit::StatusPill::new("packages-origin-pill", origin_label)
+                                    .tone(origin_tone),
                             ),
                     )
                     .when_some(state.last_updated.as_ref(), |row, ts| {
@@ -441,10 +675,34 @@ impl Workstation {
                 div()
                     .text_xs()
                     .text_color(t.muted_foreground)
-                    .child(copy::packages_preview_note(en)),
+                    .child(copy::packages_query_note(en)),
             );
 
         let mut root = v_flex().flex_1().min_h_0().gap_3().child(header);
+
+        if state.host_disconnected {
+            root = root.child(kit::StatusBanner::new(
+                kit::Tone::Warning,
+                Glyph::TriangleAlert,
+                copy::packages_host_disconnected(en),
+            ));
+        }
+
+        if let Some(ref store_err) = state.storage_error {
+            root = root.child(kit::StatusBanner::new(
+                kit::Tone::Warning,
+                Glyph::TriangleAlert,
+                format!("{}：{store_err}", copy::snapshot_storage_error_prefix(en)),
+            ));
+        }
+
+        if let Some(ref query_err) = state.query_error {
+            root = root.child(kit::StatusBanner::new(
+                kit::Tone::Danger,
+                Glyph::TriangleAlert,
+                format!("{} ({query_err})", copy::packages_query_failed(en)),
+            ));
+        }
 
         if let Some(ref io_err) = state.io_error {
             root = root.child(kit::StatusBanner::new(
@@ -500,6 +758,8 @@ impl Workstation {
                 if !state.warnings.is_empty() {
                     let msg = if state.warnings.iter().any(|w| w == "runtime_unavailable") {
                         copy::runtime_unavailable_warning(en)
+                    } else if state.warnings.iter().any(|w| w == "orphan_npm_prefix") {
+                        copy::orphan_prefix_warning(en)
                     } else {
                         copy::schema_partial_warning(en)
                     };
@@ -587,9 +847,9 @@ impl Workstation {
                 if is_refresh {
                     el = el
                         .icon(Icon::new(Glyph::RotateCw).small())
-                        .disabled(!self.ready || self.packages.loading)
+                        .disabled(!self.ready || self.packages.loading || self.packages.querying)
                         .on_click(cx.listener(|this, _, w, cx| {
-                            this.refresh_packages_schema(true, w, cx);
+                            this.refresh_packages_all(true, w, cx);
                         }));
                 }
                 el.into_any_element()

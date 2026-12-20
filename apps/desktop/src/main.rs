@@ -1,17 +1,254 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-fn main() -> std::io::Result<()> {
+use nexora_core::{
+    CommandContribution, DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, PackageQueryError,
+    PackageQueryExecutor, PackageSnapshot, PluginKind, PluginManifest, PluginRegistry, RuntimeKind,
+    ServiceContribution, ViewContribution,
+};
+use nexora_host::{HostError, PluginHost};
+use nexora_plugin_environment::{EnvironmentManagerPlugin, PLUGIN_ID as ENV_PLUGIN_ID};
+use nexora_plugin_packages::{
+    COMMAND_PACKAGES_REFRESH, PLUGIN_ID as PACKAGES_PLUGIN_ID, PackageManagerPlugin,
+    SERVICE_PACKAGES_LIST, VIEW_PACKAGES,
+};
+use nexora_plugin_runtime::{PLUGIN_ID as RUNTIME_PLUGIN_ID, RuntimeManagerPlugin};
+use nexora_protocol::{ErrorCode, PROTOCOL_VERSION, UI_SCHEMA_VERSION};
+use nexora_provider_npm::{NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
+use nexora_runtime_builtin::BuiltinRuntime;
+use nexora_runtime_process::ProcessRuntime;
+use serde_json::json;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::runtime::{Builder, Handle, Runtime};
+
+/// 桌面端只读插件宿主执行器（运行在独立多线程 Tokio 运行时上，不接触 GPUI 线程）。
+struct DesktopPackagesExecutor {
+    host: PluginHost,
+    handle: Handle,
+    runtime: Mutex<Option<Runtime>>,
+}
+
+impl DesktopPackagesExecutor {
+    fn new() -> io::Result<Self> {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("nexora-host-rt")
+            .enable_all()
+            .build()?;
+        let handle = runtime.handle().clone();
+
+        let mut registry = PluginRegistry::new();
+        let builtin = BuiltinRuntime::new();
+
+        registry
+            .register(PluginManifest {
+                id: PACKAGES_PLUGIN_ID.to_owned(),
+                name: "Package Manager".to_owned(),
+                version: "0.1.0".to_owned(),
+                kind: PluginKind::Feature,
+                protocol: PROTOCOL_VERSION,
+                ui_schema: UI_SCHEMA_VERSION,
+                runtime: RuntimeKind::Builtin,
+                activation_events: vec![
+                    format!("onView:{VIEW_PACKAGES}"),
+                    format!("onService:{SERVICE_PACKAGES_LIST}"),
+                ],
+                allowed_services: vec!["provider.npm.list".to_owned()],
+                views: vec![ViewContribution {
+                    id: VIEW_PACKAGES.to_owned(),
+                    title: "软件包管理".to_owned(),
+                }],
+                commands: vec![CommandContribution {
+                    id: COMMAND_PACKAGES_REFRESH.to_owned(),
+                    title: "刷新软件包".to_owned(),
+                }],
+                services: vec![ServiceContribution {
+                    id: SERVICE_PACKAGES_LIST.to_owned(),
+                    version: "1.0.0".to_owned(),
+                }],
+            })
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        builtin.register_handler(PACKAGES_PLUGIN_ID, Arc::new(PackageManagerPlugin));
+
+        registry
+            .register(PluginManifest {
+                id: NPM_PLUGIN_ID.to_owned(),
+                name: "npm Provider".to_owned(),
+                version: "0.1.0".to_owned(),
+                kind: PluginKind::Provider,
+                protocol: PROTOCOL_VERSION,
+                ui_schema: UI_SCHEMA_VERSION,
+                runtime: RuntimeKind::Builtin,
+                activation_events: vec!["onService:provider.npm.list".to_owned()],
+                allowed_services: vec![
+                    "runtime.node.list".to_owned(),
+                    "env.path.resolve".to_owned(),
+                ],
+                views: Vec::new(),
+                commands: Vec::new(),
+                services: vec![ServiceContribution {
+                    id: "provider.npm.list".to_owned(),
+                    version: "1.0.0".to_owned(),
+                }],
+            })
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        builtin.register_handler(NPM_PLUGIN_ID, Arc::new(NpmProviderPlugin));
+
+        registry
+            .register(PluginManifest {
+                id: ENV_PLUGIN_ID.to_owned(),
+                name: "Environment Manager".to_owned(),
+                version: "0.1.0".to_owned(),
+                kind: PluginKind::Feature,
+                protocol: PROTOCOL_VERSION,
+                ui_schema: UI_SCHEMA_VERSION,
+                runtime: RuntimeKind::Builtin,
+                activation_events: vec!["onService:env.path.resolve".to_owned()],
+                allowed_services: Vec::new(),
+                views: Vec::new(),
+                commands: Vec::new(),
+                services: vec![ServiceContribution {
+                    id: "env.path.resolve".to_owned(),
+                    version: "1.0.0".to_owned(),
+                }],
+            })
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        builtin.register_handler(ENV_PLUGIN_ID, Arc::new(EnvironmentManagerPlugin::system()));
+
+        registry
+            .register(PluginManifest {
+                id: RUNTIME_PLUGIN_ID.to_owned(),
+                name: "Runtime Manager".to_owned(),
+                version: "0.1.0".to_owned(),
+                kind: PluginKind::Feature,
+                protocol: PROTOCOL_VERSION,
+                ui_schema: UI_SCHEMA_VERSION,
+                runtime: RuntimeKind::Builtin,
+                activation_events: vec!["onService:runtime.node.list".to_owned()],
+                allowed_services: vec!["env.path.resolve".to_owned()],
+                views: Vec::new(),
+                commands: Vec::new(),
+                services: vec![ServiceContribution {
+                    id: "runtime.node.list".to_owned(),
+                    version: "1.0.0".to_owned(),
+                }],
+            })
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        builtin.register_handler(RUNTIME_PLUGIN_ID, Arc::new(RuntimeManagerPlugin::system()));
+
+        let host = PluginHost::new(
+            registry,
+            Some(Arc::new(builtin)),
+            Some(Arc::new(ProcessRuntime)),
+        );
+        Ok(Self {
+            host,
+            handle,
+            runtime: Mutex::new(Some(runtime)),
+        })
+    }
+}
+
+impl PackageQueryExecutor for DesktopPackagesExecutor {
+    fn query_packages(
+        &self,
+        generation: u64,
+        timeout: Duration,
+    ) -> Result<PackageSnapshot, PackageQueryError> {
+        let out = self
+            .handle
+            .block_on(
+                self.host
+                    .invoke_service(SERVICE_PACKAGES_LIST, "^1.0", json!({}), timeout),
+            )
+            .map_err(map_host_error)?;
+
+        let rows = out
+            .get("rows")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let warnings = out
+            .get("warnings")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let collected_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        Ok(PackageSnapshot {
+            source: DEFAULT_PACKAGES_SOURCE.to_owned(),
+            scope: DEFAULT_PACKAGES_SCOPE.to_owned(),
+            generation,
+            collected_at_ms,
+            rows,
+            warnings,
+        })
+    }
+
+    fn shutdown(&self, grace: Duration) {
+        self.handle.block_on(self.host.shutdown_all(grace));
+        if let Ok(mut guard) = self.runtime.lock()
+            && let Some(rt) = guard.take()
+        {
+            rt.shutdown_timeout(Duration::from_millis(500));
+        }
+    }
+}
+
+fn map_host_error(err: HostError) -> PackageQueryError {
+    match err {
+        HostError::ShuttingDown => PackageQueryError::ShuttingDown,
+        HostError::NotFound(_) => PackageQueryError::ServiceUnavailable,
+        HostError::Rpc(rpc) => match rpc.error_code() {
+            ErrorCode::ServiceUnavailable => PackageQueryError::ServiceUnavailable,
+            ErrorCode::Timeout => PackageQueryError::Timeout,
+            ErrorCode::SessionClosed => PackageQueryError::Disconnected,
+            _ => PackageQueryError::Failed(rpc.to_string()),
+        },
+        HostError::Runtime(rt_err) => {
+            if matches!(rt_err, nexora_host::RuntimeError::Timeout { .. }) {
+                PackageQueryError::Timeout
+            } else {
+                PackageQueryError::Failed(rt_err.to_string())
+            }
+        }
+        other => PackageQueryError::Failed(other.to_string()),
+    }
+}
+
+fn main() -> io::Result<()> {
     let storage = nexora_storage::Portable::beside_executable()?;
     let root = storage.root().to_path_buf();
     nexora_core::cleanup_stale_updates(&root);
     let (commands, events, worker) = nexora_core::start(storage)?;
     let (updates, update_events, update_worker) =
         nexora_core::start_updates(root.join("updates"), env!("CARGO_PKG_VERSION"))?;
-    nexora_ui::run(commands, events, updates, update_events);
-    // 主循环结束后先等待配置保存队列排空，再退出更新线程并按需拉起外部替换脚本。
+    let executor = DesktopPackagesExecutor::new()?;
+    let (packages_host, packages_events, packages_worker) =
+        nexora_core::start_packages_host(executor)?;
+    nexora_ui::run(
+        commands,
+        events,
+        updates,
+        update_events,
+        packages_host,
+        packages_events,
+    );
+    // 退出顺序：先停插件宿主并回收子进程，再排空配置/快照事务并关闭 state.db，最后处理更新脚本。
+    let _ = packages_worker.shutdown(Duration::from_secs(3));
     worker
         .shutdown()
-        .map_err(|_| std::io::Error::other("IO worker stopped"))?;
+        .map_err(|_| io::Error::other("IO worker stopped"))?;
     let _ = update_worker.shutdown_and_apply()?;
     Ok(())
 }
