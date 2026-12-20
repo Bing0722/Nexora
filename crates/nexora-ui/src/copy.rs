@@ -428,14 +428,6 @@ pub const fn pkg_mutation_failed(english: bool) -> &'static str {
     )
 }
 
-pub const fn pkg_missing_npm_bin(english: bool) -> &'static str {
-    tr(
-        english,
-        "未能定位该包所属的 npm 可执行文件路径，暂不可执行写操作。",
-        "Could not locate the npm executable for this package; mutations are disabled.",
-    )
-}
-
 pub const fn pkg_npm_path_label(english: bool) -> &'static str {
     tr(english, "npm 路径", "npm path")
 }
@@ -446,6 +438,126 @@ pub const fn pkg_node_path_label(english: bool) -> &'static str {
 
 pub const fn pkg_prefix_path_label(english: bool) -> &'static str {
     tr(english, "全局包目录", "Global modules")
+}
+
+pub const fn pkg_menu_details(english: bool) -> &'static str {
+    tr(english, "查看详情…", "View details…")
+}
+
+pub const fn pkg_menu_open_location(english: bool) -> &'static str {
+    tr(english, "打开位置", "Open location")
+}
+
+pub const fn pkg_detail_sheet_title(english: bool) -> &'static str {
+    tr(english, "软件包详情", "Package details")
+}
+
+pub const fn pkg_detail_description(english: bool) -> &'static str {
+    tr(english, "描述", "Description")
+}
+
+pub const fn pkg_detail_no_description(english: bool) -> &'static str {
+    tr(english, "暂无描述信息。", "No description available.")
+}
+
+pub const fn pkg_detail_bins(english: bool) -> &'static str {
+    tr(english, "命令行入口", "CLI commands")
+}
+
+pub const fn pkg_detail_homepage(english: bool) -> &'static str {
+    tr(english, "主页", "Homepage")
+}
+
+pub const fn pkg_detail_install_path(english: bool) -> &'static str {
+    tr(english, "安装位置", "Install path")
+}
+
+pub const fn pkg_open_dir_failed(english: bool) -> &'static str {
+    tr(english, "无法打开目标目录。", "Could not open directory.")
+}
+
+pub fn pkg_selected_count(count: usize, english: bool) -> String {
+    if english {
+        format!("{count} selected")
+    } else {
+        format!("已选 {count} 项")
+    }
+}
+
+pub fn pkg_batch_upgrade_btn(count: usize, english: bool) -> String {
+    if english {
+        format!("Upgrade ({count})…")
+    } else {
+        format!("批量升级 ({count})…")
+    }
+}
+
+pub fn pkg_batch_uninstall_btn(count: usize, english: bool) -> String {
+    if english {
+        format!("Uninstall ({count})…")
+    } else {
+        format!("批量卸载 ({count})…")
+    }
+}
+
+pub const fn pkg_clear_selection(english: bool) -> &'static str {
+    tr(english, "取消选择", "Clear")
+}
+
+pub const fn pkg_batch_upgrade_title(english: bool) -> &'static str {
+    tr(english, "批量升级软件包", "Upgrade selected packages")
+}
+
+pub const fn pkg_batch_uninstall_title(english: bool) -> &'static str {
+    tr(english, "批量卸载软件包", "Uninstall selected packages")
+}
+
+pub const fn pkg_confirm_batch_upgrade(english: bool) -> &'static str {
+    tr(english, "确认批量升级", "Upgrade all")
+}
+
+pub const fn pkg_confirm_batch_uninstall(english: bool) -> &'static str {
+    tr(english, "确认批量卸载", "Uninstall all")
+}
+
+pub fn pkg_batch_more_items(count: usize, english: bool) -> String {
+    if english {
+        format!("…and {count} more")
+    } else {
+        format!("…另有 {count} 项")
+    }
+}
+
+pub fn pkg_batch_done_ok(ok: usize, total: usize, english: bool) -> String {
+    if english {
+        format!("Batch operation finished ({ok}/{total}).")
+    } else {
+        format!("批量操作完成（成功 {ok}/{total}）。")
+    }
+}
+
+pub fn pkg_batch_done_partial(ok: usize, total: usize, failed: usize, english: bool) -> String {
+    if english {
+        format!("Batch finished with errors ({ok}/{total} ok, {failed} failed).")
+    } else {
+        format!("批量操作部分失败（成功 {ok}/{total}，失败 {failed}）。")
+    }
+}
+
+pub const fn pkg_select_all_label(english: bool) -> &'static str {
+    tr(english, "全选当前列表", "Select all visible")
+}
+
+pub const fn pkg_detail_runtime(english: bool) -> &'static str {
+    tr(english, "所属运行时", "Runtime")
+}
+
+pub fn pkg_provider_npm_tab(count: usize) -> String {
+    if count > 0 {
+        format!("npm ({count})")
+    } else {
+        "npm".to_owned()
+    }
 }
 
 pub const fn portable_edition(english: bool) -> &'static str {

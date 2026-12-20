@@ -346,6 +346,10 @@ struct ScannedPackage {
     name: String,
     version: Option<String>,
     install_path: String,
+    description: Option<String>,
+    license: Option<String>,
+    homepage: Option<String>,
+    bins: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -727,6 +731,10 @@ impl NpmProviderPlugin {
                     "installation_id": scope_key.clone(),
                     "npm_bin": eff_npm_bin.clone(),
                     "install_path": pkg.install_path,
+                    "description": pkg.description,
+                    "license": pkg.license,
+                    "homepage": pkg.homepage,
+                    "bins": pkg.bins,
                     "attribution": attribution,
                     "path_index": eff_path_index,
                     "active": eff_active
@@ -1261,11 +1269,64 @@ fn read_package_metadata(pkg_dir: &Path, fallback_name: &str) -> ReadMetaOutcome
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(240).collect());
+    let license = extract_license(obj.get("license"));
+    let homepage = obj
+        .get("homepage")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && (s.starts_with("https://") || s.starts_with("http://")))
+        .map(|s| s.chars().take(200).collect());
+    let bins = extract_bins(obj.get("bin"), &name);
+
     ReadMetaOutcome::Found(ScannedPackage {
         name,
         version,
         install_path: pkg_dir.to_string_lossy().into_owned(),
+        description,
+        license,
+        homepage,
+        bins,
     })
+}
+
+fn extract_license(val: Option<&Value>) -> Option<String> {
+    let raw = match val {
+        Some(Value::String(s)) => s.trim(),
+        Some(Value::Object(map)) => map.get("type").and_then(Value::as_str)?.trim(),
+        _ => return None,
+    };
+    (!raw.is_empty()).then(|| raw.chars().take(48).collect())
+}
+
+fn extract_bins(val: Option<&Value>, pkg_name: &str) -> Vec<String> {
+    match val {
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            let short = pkg_name
+                .rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(pkg_name);
+            vec![short.to_owned()]
+        }
+        Some(Value::Object(map)) => {
+            let mut keys: Vec<String> = map
+                .keys()
+                .map(|k| k.trim())
+                .filter(|k| !k.is_empty())
+                .map(|k| k.chars().take(48).collect())
+                .collect();
+            keys.sort();
+            keys.truncate(8);
+            keys
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn unknown_prefix_scope(root: &Path, root_idx: usize) -> String {
@@ -1364,5 +1425,52 @@ mod tests {
                 "应拒绝非法包规范：{bad}"
             );
         }
+    }
+
+    #[test]
+    fn extracts_sanitized_package_details_and_rejects_unsafe_homepage() {
+        let dir = std::env::temp_dir().join(format!("nexora-npm-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pkg = json!({
+            "name": "@biomejs/biome",
+            "version": "1.9.4",
+            "description": "  Fast formatter and linter  ",
+            "license": { "type": "MIT" },
+            "homepage": "javascript:alert(1)",
+            "bin": { "biome": "./bin/biome", "b2": "./bin/b2" }
+        });
+        fs::write(dir.join("package.json"), pkg.to_string()).unwrap();
+
+        let ReadMetaOutcome::Found(meta) = read_package_metadata(&dir, "fallback") else {
+            panic!("预期成功读取元数据");
+        };
+        assert_eq!(
+            meta.description.as_deref(),
+            Some("Fast formatter and linter")
+        );
+        assert_eq!(meta.license.as_deref(), Some("MIT"));
+        assert_eq!(meta.homepage, None, "禁止接受非 http(s) 主页链接");
+        assert_eq!(meta.bins, vec!["b2", "biome"]);
+
+        let pkg_https = json!({
+            "name": "typescript",
+            "version": "5.8.2",
+            "license": "Apache-2.0",
+            "homepage": "https://www.typescriptlang.org/",
+            "bin": "./bin/tsc"
+        });
+        fs::write(dir.join("package.json"), pkg_https.to_string()).unwrap();
+        let ReadMetaOutcome::Found(meta2) = read_package_metadata(&dir, "fallback") else {
+            panic!("预期成功读取元数据");
+        };
+        assert_eq!(meta2.license.as_deref(), Some("Apache-2.0"));
+        assert_eq!(
+            meta2.homepage.as_deref(),
+            Some("https://www.typescriptlang.org/")
+        );
+        assert_eq!(meta2.bins, vec!["typescript"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

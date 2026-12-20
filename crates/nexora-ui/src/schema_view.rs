@@ -1,18 +1,21 @@
-//! 基于 `nexora-ui-schema` 与 GPUI Kit `DataTable` 的 npm 软件包管理工作区。
+//! 多提供者软件包管理工作区（当前交付 `npm`，预留 `cargo` / `vcpkg` / `winget` 独立面板结构）。
 //!
-//! 功能：
-//! - 展示自动检测到的多套 Node.js / npm 路径与前缀切换（活动 PATH / 其他路径 / 独立前缀）；
-//! - 实时搜索过滤、可升级版本筛选与列定义热刷新（`./views/packages.json`）；
-//! - 选中包展示详情与操作栏，并通过居中确认弹窗提交安装、升级与卸载命令。
+//! 交互设计：
+//! - 顶部紧凑展示页面标题、提供者 `TabBar` 与快照状态胶囊；
+//! - `npm` 面板内含多路径环境切换条（附打开目录按钮）、搜索/筛选/批量操作工具栏；
+//! - 宽松舒适的 `DataTable`（左侧独立 44px 多选勾选列 + 增大列内边距），取消底部常驻详情条；
+//! - 右键行弹出原生 `ContextMenu`（查看详情 / 打开位置 / 升级 / 卸载），双击行打开右侧详情 `Sheet`。
 
-use crate::{Workstation, copy, kit};
+use crate::{Workstation, copy, kit, packages_dialogs::BatchPreviewItem};
 use gpui_kit::{
     assets::IconName as Glyph,
     component::{
         ActiveTheme, Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         h_flex,
         input::{Input, InputEvent, InputState},
+        menu::{PopupMenu, PopupMenuItem},
         tab::TabBar,
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
         v_flex,
@@ -21,8 +24,9 @@ use gpui_kit::{
     *,
 };
 use nexora_core::{
-    Command, Job, NpmInstallation, PackageMutationKind, PackageOutdatedEntry, PackageQueryError,
-    PackageQueryResult, PackageSnapshot, SnapshotStorageError,
+    Command, Job, NpmInstallation, PackageBatchMutationItem, PackageMutationKind,
+    PackageOutdatedEntry, PackageQueryError, PackageQueryResult, PackageSnapshot,
+    SnapshotStorageError,
 };
 use nexora_ui_schema::{
     PageSchema, SchemaLimits, TableColumn, TableNode, TableRow, UiNode, ValidationError,
@@ -30,7 +34,15 @@ use nexora_ui_schema::{
     default_packages_schema_json, format_cell_value, parse_table_data, validate_page,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+/// 软件包提供者标识（每个来源拥有独立的视图区域与命令语义）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PackageProviderId {
+    #[default]
+    Npm,
+}
 
 /// 视图 Schema 的当前来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,37 +66,57 @@ pub(super) enum DataOrigin {
     },
 }
 
-/// 驱动 GPUI Kit `DataTable` 的动态列与行代理。
+/// 驱动 GPUI Kit `DataTable` 的多选勾选列 + 动态列 + 右键菜单代理。
 pub(super) struct DynamicTableDelegate {
+    view: Option<WeakEntity<Workstation>>,
     columns: Vec<TableColumn>,
     rows: Vec<TableRow>,
+    checked_ids: HashSet<String>,
+    outdated_map: HashMap<(String, String), String>,
     unknown_label: SharedString,
+    english: bool,
+    mutating: bool,
 }
 
 impl DynamicTableDelegate {
     pub(super) fn new(
+        view: Option<WeakEntity<Workstation>>,
         columns: Vec<TableColumn>,
         rows: Vec<TableRow>,
         unknown_label: SharedString,
     ) -> Self {
         Self {
+            view,
             columns,
             rows,
+            checked_ids: HashSet::new(),
+            outdated_map: HashMap::new(),
             unknown_label,
+            english: false,
+            mutating: false,
         }
     }
 
-    /// 原地更新列定义与行数据，并返回旧选中领域 ID 在新数据中的行索引。
+    /// 原地更新列定义、行数据与勾选状态，并返回旧选中领域 ID 在新数据中的行索引。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_update(
         &mut self,
         columns: Vec<TableColumn>,
         rows: Vec<TableRow>,
+        checked_ids: HashSet<String>,
+        outdated_map: HashMap<(String, String), String>,
         unknown_label: SharedString,
+        english: bool,
+        mutating: bool,
         selected_id: Option<&str>,
     ) -> Option<usize> {
         self.columns = columns;
         self.rows = rows;
+        self.checked_ids = checked_ids;
+        self.outdated_map = outdated_map;
         self.unknown_label = unknown_label;
+        self.english = english;
+        self.mutating = mutating;
         selected_id.and_then(|id| self.rows.iter().position(|row| row.id == id))
     }
 
@@ -92,26 +124,26 @@ impl DynamicTableDelegate {
         self.rows.get(row_ix).map(|row| row.id.as_str())
     }
 
-    pub(super) fn row_by_id(&self, id: &str) -> Option<&TableRow> {
-        self.rows.iter().find(|row| row.id == id)
-    }
-
     fn default_column_width(key: &str) -> f32 {
         match key {
-            "name" => 200.,
-            "version" => 110.,
+            "name" => 220.,
+            "version" => 115.,
             "latest" => 130.,
             "source" => 110.,
-            "runtime" => 150.,
-            "install_path" => 260.,
+            "runtime" => 155.,
+            "install_path" => 280.,
             _ => 160.,
         }
+    }
+
+    fn data_column(&self, col_ix: usize) -> Option<&TableColumn> {
+        col_ix.checked_sub(1).and_then(|ix| self.columns.get(ix))
     }
 }
 
 impl TableDelegate for DynamicTableDelegate {
     fn columns_count(&self, _cx: &App) -> usize {
-        self.columns.len()
+        self.columns.len() + 1
     }
 
     fn rows_count(&self, _cx: &App) -> usize {
@@ -119,7 +151,20 @@ impl TableDelegate for DynamicTableDelegate {
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
-        let Some(col) = self.columns.get(col_ix) else {
+        if col_ix == 0 {
+            return Column::new("__select", "")
+                .width(px(46.))
+                .min_width(px(46.))
+                .max_width(px(46.))
+                .resizable(false)
+                .paddings(Edges {
+                    top: px(0.),
+                    right: px(4.),
+                    bottom: px(0.),
+                    left: px(14.),
+                });
+        }
+        let Some(col) = self.data_column(col_ix) else {
             return Column::new("", "");
         };
         let width = col
@@ -128,9 +173,15 @@ impl TableDelegate for DynamicTableDelegate {
             .unwrap_or_else(|| Self::default_column_width(&col.key));
         Column::new(col.key.clone(), col.title.clone())
             .width(px(width))
-            .min_width(px(60.))
+            .min_width(px(72.))
             .max_width(px(800.))
             .resizable(true)
+            .paddings(Edges {
+                top: px(0.),
+                right: px(14.),
+                bottom: px(0.),
+                left: px(14.),
+            })
     }
 
     fn render_th(
@@ -139,9 +190,42 @@ impl TableDelegate for DynamicTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if col_ix == 0 {
+            let visible_count = self.rows.len();
+            let checked_visible = self
+                .rows
+                .iter()
+                .filter(|r| self.checked_ids.contains(&r.id))
+                .count();
+            let all_checked = visible_count > 0 && checked_visible == visible_count;
+            let partial = checked_visible > 0 && !all_checked;
+            let view = self.view.clone();
+            let en = self.english;
+            return div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Checkbox::new("pkg-select-all")
+                        .accessibility_label(copy::pkg_select_all_label(en))
+                        .checked(all_checked)
+                        .indeterminate(partial)
+                        .disabled(visible_count == 0)
+                        .on_click(move |checked, _, cx| {
+                            if let Some(ref view) = view {
+                                let want_all = *checked;
+                                let _ = view.update(cx, |this, cx| {
+                                    this.toggle_all_visible_packages(want_all, cx);
+                                });
+                            }
+                        }),
+                )
+                .into_any_element();
+        }
         let title = self
-            .columns
-            .get(col_ix)
+            .data_column(col_ix)
             .map(|c| c.title.clone())
             .unwrap_or_default();
         div()
@@ -151,6 +235,7 @@ impl TableDelegate for DynamicTableDelegate {
             .text_color(cx.theme().table_head_foreground)
             .truncate()
             .child(title)
+            .into_any_element()
     }
 
     fn render_td(
@@ -160,9 +245,38 @@ impl TableDelegate for DynamicTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if col_ix == 0 {
+            let row_id = self.rows.get(row_ix).map(|r| r.id.clone());
+            let checked = row_id
+                .as_ref()
+                .is_some_and(|id| self.checked_ids.contains(id));
+            let view = self.view.clone();
+            return div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Checkbox::new(("pkg-row-cb", row_ix))
+                        .checked(checked)
+                        .on_click(move |next, _, cx| {
+                            if let (Some(view), Some(id)) = (&view, &row_id) {
+                                let id = id.clone();
+                                let next = *next;
+                                let _ = view.update(cx, |this, cx| {
+                                    this.set_package_checked(id, next, cx);
+                                });
+                            }
+                        }),
+                )
+                .into_any_element();
+        }
+
         let t = cx.theme();
-        let col_key = self.columns.get(col_ix).map(|c| c.key.as_str());
-        let (text, is_unknown) = match (self.rows.get(row_ix), self.columns.get(col_ix)) {
+        let col = self.data_column(col_ix);
+        let col_key = col.map(|c| c.key.as_str());
+        let (text, is_unknown) = match (self.rows.get(row_ix), col) {
             (Some(row), Some(col)) => {
                 format_cell_value(row.cells.get(&col.key), self.unknown_label.as_ref())
             }
@@ -187,20 +301,152 @@ impl TableDelegate for DynamicTableDelegate {
             .truncate()
             .text_color(color)
             .child(text)
+            .into_any_element()
+    }
+
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let Some(row) = self.rows.get(row_ix) else {
+            return menu;
+        };
+        let Some(view) = self.view.clone() else {
+            return menu;
+        };
+        let en = self.english;
+        let row_id = row.id.clone();
+        let (name, _) = format_cell_value(row.cells.get("name"), copy::unknown_value(en));
+        let (version, _) = format_cell_value(row.cells.get("version"), copy::unknown_value(en));
+        let install_path = row
+            .cells
+            .get("install_path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let npm_bin = row
+            .cells
+            .get("npm_bin")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let installation_id = row
+            .cells
+            .get("installation_id")
+            .or_else(|| row.cells.get("runtime_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let latest_ver = self
+            .outdated_map
+            .get(&(installation_id.clone(), name.clone()))
+            .cloned();
+        let can_mutate = npm_bin.is_some() && !self.mutating;
+        let can_open_dir = !install_path.is_empty();
+        let upgrade_label = match latest_ver.as_deref() {
+            Some(ver) => copy::pkg_upgrade_to_btn(ver, en),
+            None => copy::pkg_upgrade_btn(en).to_owned(),
+        };
+
+        let view_detail = view.clone();
+        let row_id_detail = row_id.clone();
+        let view_open = view.clone();
+        let path_open = install_path.clone();
+
+        let view_up = view.clone();
+        let npm_up = npm_bin.clone();
+        let name_up = name.clone();
+        let ver_up = version.clone();
+        let latest_up = latest_ver.clone();
+        let inst_up = installation_id.clone();
+
+        let view_un = view;
+        let npm_un = npm_bin;
+        let name_un = name;
+        let ver_un = version;
+        let inst_un = installation_id;
+
+        menu.item(
+            PopupMenuItem::new(copy::pkg_menu_details(en))
+                .icon(Glyph::Info)
+                .on_click(move |_, w, cx| {
+                    let _ = view_detail.update(cx, |this, cx| {
+                        this.open_package_detail_sheet(row_id_detail.clone(), w, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(copy::pkg_menu_open_location(en))
+                .icon(Glyph::FolderOpen)
+                .disabled(!can_open_dir)
+                .on_click(move |_, w, cx| {
+                    let _ = view_open.update(cx, |this, cx| {
+                        this.open_package_location(path_open.clone(), w, cx);
+                    });
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(upgrade_label)
+                .icon(Glyph::ArrowUp)
+                .disabled(!can_mutate)
+                .on_click(move |_, w, cx| {
+                    if let Some(ref bin) = npm_up {
+                        let _ = view_up.update(cx, |this, cx| {
+                            this.open_upgrade_package_dialog(
+                                name_up.clone(),
+                                ver_up.clone(),
+                                latest_up.clone(),
+                                inst_up.clone(),
+                                bin.clone(),
+                                w,
+                                cx,
+                            );
+                        });
+                    }
+                }),
+        )
+        .item(
+            PopupMenuItem::new(copy::pkg_uninstall_btn(en))
+                .icon(Glyph::Trash)
+                .danger()
+                .disabled(!can_mutate)
+                .on_click(move |_, w, cx| {
+                    if let Some(ref bin) = npm_un {
+                        let _ = view_un.update(cx, |this, cx| {
+                            this.open_uninstall_package_dialog(
+                                name_un.clone(),
+                                ver_un.clone(),
+                                inst_un.clone(),
+                                bin.clone(),
+                                w,
+                                cx,
+                            );
+                        });
+                    }
+                }),
+        )
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _cx: &App) -> Option<SharedString> {
+        if col_ix == 0 {
+            return None;
+        }
         let row = self.rows.get(row_ix)?;
-        let col = self.columns.get(col_ix)?;
+        let col = self.data_column(col_ix)?;
         let (text, _) = format_cell_value(row.cells.get(&col.key), self.unknown_label.as_ref());
         Some(SharedString::from(text))
     }
 }
 
-/// 软件包声明式视图状态、多路径环境清单与虚拟化 `DataTable` 句柄。
+/// 软件包声明式视图状态、多路径环境清单、勾选集合与虚拟化 `DataTable` 句柄。
 pub(super) struct PackagesSchemaState {
     pub(super) table_state: Entity<TableState<DynamicTableDelegate>>,
     pub(super) search_input: Entity<InputState>,
+    pub(super) active_provider: PackageProviderId,
     pub(super) source: SchemaSource,
     pub(super) origin: DataOrigin,
     pub(super) generation: u64,
@@ -219,6 +465,7 @@ pub(super) struct PackagesSchemaState {
     pub(super) data_rows: Vec<TableRow>,
     pub(super) installations: Vec<NpmInstallation>,
     pub(super) outdated_map: HashMap<(String, String), String>,
+    pub(super) checked_row_ids: HashSet<String>,
     pub(super) selected_installation_id: Option<String>,
     pub(super) install_target_id: Option<String>,
     pub(super) search_query: String,
@@ -259,6 +506,7 @@ impl PackagesSchemaState {
         let warnings = data.warnings;
 
         let delegate = DynamicTableDelegate::new(
+            Some(cx.weak_entity()),
             initial_cols,
             data_rows.clone(),
             SharedString::from(copy::unknown_value(false)),
@@ -273,13 +521,23 @@ impl PackagesSchemaState {
                 .row_header(false)
         });
 
-        let table_sub = cx.subscribe(&table_state, |this, table, event: &TableEvent, cx| {
-            if let TableEvent::SelectRow(ix) = event {
-                let next_id = table.read(cx).delegate().row_id(*ix).map(str::to_owned);
-                this.packages.selected_row_id = next_id;
-                cx.notify();
-            }
-        });
+        let table_sub = cx.subscribe_in(
+            &table_state,
+            window,
+            |this, table, event: &TableEvent, w, cx| match event {
+                TableEvent::SelectRow(ix) => {
+                    let next_id = table.read(cx).delegate().row_id(*ix).map(str::to_owned);
+                    this.packages.selected_row_id = next_id;
+                    cx.notify();
+                }
+                TableEvent::DoubleClickedRow(ix) => {
+                    if let Some(row_id) = table.read(cx).delegate().row_id(*ix).map(str::to_owned) {
+                        this.open_package_detail_sheet(row_id, w, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
 
         let search_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(copy::pkg_search_placeholder(false)));
@@ -297,6 +555,7 @@ impl PackagesSchemaState {
         Self {
             table_state,
             search_input,
+            active_provider: PackageProviderId::Npm,
             source: SchemaSource::BuiltinSample,
             origin: DataOrigin::SampleFallback,
             generation: 0,
@@ -315,6 +574,7 @@ impl PackagesSchemaState {
             data_rows,
             installations: Vec::new(),
             outdated_map: HashMap::new(),
+            checked_row_ids: HashSet::new(),
             selected_installation_id: None,
             install_target_id: None,
             search_query: String::new(),
@@ -371,6 +631,44 @@ impl PackagesSchemaState {
         self.outdated_map.len()
     }
 
+    /// 过滤并返回当前可见的已勾选行（筛选隐藏的行绝不参与批量操作）。
+    pub(super) fn visible_checked_items(&self, english: bool) -> Vec<BatchPreviewItem> {
+        self.build_visible_rows(english)
+            .into_iter()
+            .filter(|r| self.checked_row_ids.contains(&r.id))
+            .filter_map(|row| {
+                let npm_bin = row
+                    .cells
+                    .get("npm_bin")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)?;
+                let installation_id = row
+                    .cells
+                    .get("installation_id")
+                    .or_else(|| row.cells.get("runtime_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let (name, _) =
+                    format_cell_value(row.cells.get("name"), copy::unknown_value(english));
+                let (current_version, _) =
+                    format_cell_value(row.cells.get("version"), copy::unknown_value(english));
+                let target_version = self
+                    .outdated_map
+                    .get(&(installation_id.clone(), name.clone()))
+                    .cloned();
+                Some(BatchPreviewItem {
+                    installation_id,
+                    npm_bin,
+                    name,
+                    current_version,
+                    target_version,
+                })
+            })
+            .collect()
+    }
+
     /// 过滤并合并 `latest` 可升级状态后原地刷新虚拟表格（保持领域 ID 选中且不抢焦点）。
     pub(super) fn rebuild_visible_table(&mut self, english: bool, cx: &mut Context<Workstation>) {
         let cols = self
@@ -381,78 +679,33 @@ impl PackagesSchemaState {
             .unwrap_or_default();
         let unknown = SharedString::from(copy::unknown_value(english));
         let rows = self.build_visible_rows(english);
+        let checked = self.checked_row_ids.clone();
+        let outdated = self.outdated_map.clone();
+        let mutating = self.mutating;
         let selected = self.selected_row_id.clone();
-        self.update_table(cols, rows, unknown, selected.as_deref(), cx);
+        self.update_table(
+            cols,
+            rows,
+            checked,
+            outdated,
+            unknown,
+            english,
+            mutating,
+            selected.as_deref(),
+            cx,
+        );
     }
 
     fn build_visible_rows(&self, english: bool) -> Vec<TableRow> {
-        let inst_filter = self.selected_installation_id.as_deref();
-        let query = self.search_query.as_str();
-        let mut out = Vec::new();
-        for row in &self.data_rows {
-            if let Some(target_inst) = inst_filter {
-                let row_inst = row
-                    .cells
-                    .get("installation_id")
-                    .or_else(|| row.cells.get("runtime_id"))
-                    .and_then(Value::as_str);
-                if row_inst != Some(target_inst) {
-                    continue;
-                }
-            }
-            let name = row.cells.get("name").and_then(Value::as_str).unwrap_or("");
-            let inst_key = row
-                .cells
-                .get("installation_id")
-                .or_else(|| row.cells.get("runtime_id"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let latest_opt = self
-                .outdated_map
-                .get(&(inst_key.to_owned(), name.to_owned()))
-                .cloned();
-            if self.outdated_only && latest_opt.is_none() {
-                continue;
-            }
-            if !query.is_empty() {
-                let version = row
-                    .cells
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let path = row
-                    .cells
-                    .get("install_path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let runtime = row
-                    .cells
-                    .get("runtime")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let matched = name.to_ascii_lowercase().contains(query)
-                    || version.to_ascii_lowercase().contains(query)
-                    || path.to_ascii_lowercase().contains(query)
-                    || runtime.to_ascii_lowercase().contains(query);
-                if !matched {
-                    continue;
-                }
-            }
-            let mut cells = row.cells.clone();
-            let latest_cell = match latest_opt {
-                Some(ver) => Value::String(format!("↑ {ver}")),
-                None if self.outdated_checked_once => {
-                    Value::String(copy::pkg_latest_current(english).to_owned())
-                }
-                None => Value::String(copy::pkg_latest_unchecked(english).to_owned()),
-            };
-            cells.insert("latest".to_owned(), latest_cell);
-            out.push(TableRow {
-                id: row.id.clone(),
-                cells,
-            });
-        }
-        out
+        filter_visible_rows(
+            &self.data_rows,
+            self.selected_installation_id.as_deref(),
+            &self.search_query,
+            self.outdated_only,
+            self.outdated_checked_once,
+            &self.outdated_map,
+            english,
+        )
     }
 
     /// 将启动时读取到的 SQLite 缓存快照应用到表格（仅在尚未收到实时扫描前覆盖）。
@@ -519,6 +772,8 @@ impl PackagesSchemaState {
                 self.has_live_scanned = true;
                 self.query_error = None;
                 let collected_at = format_utc_hms(snapshot.collected_at_ms);
+                let valid_ids: HashSet<String> = parsed.rows.iter().map(|r| r.id.clone()).collect();
+                self.checked_row_ids.retain(|id| valid_ids.contains(id));
                 self.data_rows = parsed.rows;
                 self.installations = snapshot.installations.clone();
                 if let Some(ref sel) = self.selected_installation_id
@@ -664,18 +919,30 @@ impl PackagesSchemaState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_table(
         &mut self,
         cols: Vec<TableColumn>,
         rows: Vec<TableRow>,
+        checked_ids: HashSet<String>,
+        outdated_map: HashMap<(String, String), String>,
         unknown: SharedString,
+        english: bool,
+        mutating: bool,
         selected_id: Option<&str>,
         cx: &mut Context<Workstation>,
     ) {
         let restored = self.table_state.update(cx, |table, cx| {
-            let next_ix = table
-                .delegate_mut()
-                .apply_update(cols, rows, unknown, selected_id);
+            let next_ix = table.delegate_mut().apply_update(
+                cols,
+                rows,
+                checked_ids,
+                outdated_map,
+                unknown,
+                english,
+                mutating,
+                selected_id,
+            );
             table.refresh(cx);
             if let Some(ix) = next_ix {
                 table.set_selected_row(ix, cx);
@@ -688,6 +955,81 @@ impl PackagesSchemaState {
             self.selected_row_id = None;
         }
     }
+}
+
+fn filter_visible_rows(
+    data_rows: &[TableRow],
+    inst_filter: Option<&str>,
+    query: &str,
+    outdated_only: bool,
+    outdated_checked_once: bool,
+    outdated_map: &HashMap<(String, String), String>,
+    english: bool,
+) -> Vec<TableRow> {
+    let mut out = Vec::new();
+    for row in data_rows {
+        if let Some(target_inst) = inst_filter {
+            let row_inst = row
+                .cells
+                .get("installation_id")
+                .or_else(|| row.cells.get("runtime_id"))
+                .and_then(Value::as_str);
+            if row_inst != Some(target_inst) {
+                continue;
+            }
+        }
+        let name = row.cells.get("name").and_then(Value::as_str).unwrap_or("");
+        let inst_key = row
+            .cells
+            .get("installation_id")
+            .or_else(|| row.cells.get("runtime_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let latest_opt = outdated_map
+            .get(&(inst_key.to_owned(), name.to_owned()))
+            .cloned();
+        if outdated_only && latest_opt.is_none() {
+            continue;
+        }
+        if !query.is_empty() {
+            let version = row
+                .cells
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let path = row
+                .cells
+                .get("install_path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let runtime = row
+                .cells
+                .get("runtime")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let matched = name.to_ascii_lowercase().contains(query)
+                || version.to_ascii_lowercase().contains(query)
+                || path.to_ascii_lowercase().contains(query)
+                || runtime.to_ascii_lowercase().contains(query);
+            if !matched {
+                continue;
+            }
+        }
+        let mut cells = row.cells.clone();
+        let latest_cell = match latest_opt {
+            Some(ver) => Value::String(format!("↑ {ver}")),
+            None if outdated_checked_once => {
+                Value::String(copy::pkg_latest_current(english).to_owned())
+            }
+            None => Value::String(copy::pkg_latest_unchecked(english).to_owned()),
+        };
+        cells.insert("latest".to_owned(), latest_cell);
+        out.push(TableRow {
+            id: row.id.clone(),
+            cells,
+        });
+    }
+    out
 }
 
 fn first_table_columns(page: &PageSchema) -> Option<Vec<TableColumn>> {
@@ -713,6 +1055,60 @@ fn format_utc_hms(ms: u64) -> String {
 }
 
 impl Workstation {
+    pub(super) fn set_package_checked(
+        &mut self,
+        row_id: String,
+        checked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if checked {
+            self.packages.checked_row_ids.insert(row_id);
+        } else {
+            self.packages.checked_row_ids.remove(&row_id);
+        }
+        self.packages.rebuild_visible_table(self.prefs.english, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_all_visible_packages(&mut self, select_all: bool, cx: &mut Context<Self>) {
+        let visible_ids: Vec<String> = self
+            .packages
+            .build_visible_rows(self.prefs.english)
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        if select_all {
+            for id in visible_ids {
+                self.packages.checked_row_ids.insert(id);
+            }
+        } else {
+            for id in visible_ids {
+                self.packages.checked_row_ids.remove(&id);
+            }
+        }
+        self.packages.rebuild_visible_table(self.prefs.english, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_package_location(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = nexora_core::open_local_directory(Path::new(&path)) {
+            let en = self.prefs.english;
+            crate::toast::push(
+                window,
+                cx,
+                crate::toast::ToastKind::Error,
+                self.prefs.toast_placement,
+                copy::page_title(nexora_core::Page::Packages, en),
+                format!("{} ({err})", copy::pkg_open_dir_failed(en)),
+            );
+        }
+    }
+
     pub(super) fn refresh_packages_schema(
         &mut self,
         manual: bool,
@@ -822,12 +1218,14 @@ impl Workstation {
         };
         let generation = self.packages.next_mutation_generation();
         self.packages.mutating = true;
+        self.packages.rebuild_visible_table(self.prefs.english, cx);
         if let Err(err) = self
             .packages_host
             .request_install(generation, target_id, npm_bin, spec)
         {
             self.packages.mutating = false;
             self.packages.query_error = Some(err.to_string());
+            self.packages.rebuild_visible_table(self.prefs.english, cx);
             crate::toast::push(
                 window,
                 cx,
@@ -854,6 +1252,7 @@ impl Workstation {
     ) {
         let generation = self.packages.next_mutation_generation();
         self.packages.mutating = true;
+        self.packages.rebuild_visible_table(self.prefs.english, cx);
         if let Err(err) = self.packages_host.request_upgrade(
             generation,
             installation_id,
@@ -863,6 +1262,7 @@ impl Workstation {
         ) {
             self.packages.mutating = false;
             self.packages.query_error = Some(err.to_string());
+            self.packages.rebuild_visible_table(self.prefs.english, cx);
             crate::toast::push(
                 window,
                 cx,
@@ -885,12 +1285,43 @@ impl Workstation {
     ) {
         let generation = self.packages.next_mutation_generation();
         self.packages.mutating = true;
+        self.packages.rebuild_visible_table(self.prefs.english, cx);
         if let Err(err) =
             self.packages_host
                 .request_uninstall(generation, installation_id, npm_bin, name)
         {
             self.packages.mutating = false;
             self.packages.query_error = Some(err.to_string());
+            self.packages.rebuild_visible_table(self.prefs.english, cx);
+            crate::toast::push(
+                window,
+                cx,
+                crate::toast::ToastKind::Error,
+                self.prefs.toast_placement,
+                copy::page_title(nexora_core::Page::Packages, self.prefs.english),
+                copy::pkg_mutation_failed(self.prefs.english),
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_batch_mutation(
+        &mut self,
+        kind: PackageMutationKind,
+        items: Vec<PackageBatchMutationItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.packages.next_mutation_generation();
+        self.packages.mutating = true;
+        self.packages.rebuild_visible_table(self.prefs.english, cx);
+        if let Err(err) = self
+            .packages_host
+            .request_batch_mutation(generation, kind, items)
+        {
+            self.packages.mutating = false;
+            self.packages.query_error = Some(err.to_string());
+            self.packages.rebuild_visible_table(self.prefs.english, cx);
             crate::toast::push(
                 window,
                 cx,
@@ -916,7 +1347,6 @@ impl Workstation {
         self.packages.mutating = false;
         match result {
             Ok(_) => {
-                // 写操作完成后清除对应包的旧升级提示并自动重新扫描真实状态。
                 if matches!(
                     kind,
                     PackageMutationKind::Uninstall | PackageMutationKind::Upgrade
@@ -937,6 +1367,7 @@ impl Workstation {
             }
             Err(err) => {
                 self.packages.query_error = Some(err.to_string());
+                self.packages.rebuild_visible_table(en, cx);
                 crate::toast::push(
                     window,
                     cx,
@@ -947,6 +1378,56 @@ impl Workstation {
                 );
             }
         }
+    }
+
+    pub(super) fn handle_batch_mutation_finished(
+        &mut self,
+        total: usize,
+        succeeded: usize,
+        failed: Vec<(String, String)>,
+        succeeded_keys: Vec<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let en = self.prefs.english;
+        self.packages.mutating = false;
+        for key in succeeded_keys {
+            self.packages.outdated_map.remove(&key);
+        }
+        if failed.is_empty() {
+            self.packages.checked_row_ids.clear();
+            crate::toast::push(
+                window,
+                cx,
+                crate::toast::ToastKind::Success,
+                self.prefs.toast_placement,
+                copy::page_title(nexora_core::Page::Packages, en),
+                copy::pkg_batch_done_ok(succeeded, total, en),
+            );
+        } else {
+            let kind = if succeeded > 0 {
+                crate::toast::ToastKind::Warning
+            } else {
+                crate::toast::ToastKind::Error
+            };
+            self.packages.query_error = Some(
+                failed
+                    .iter()
+                    .take(2)
+                    .map(|(n, e)| format!("{n}: {e}"))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
+            crate::toast::push(
+                window,
+                cx,
+                kind,
+                self.prefs.toast_placement,
+                copy::page_title(nexora_core::Page::Packages, en),
+                copy::pkg_batch_done_partial(succeeded, total, failed.len(), en),
+            );
+        }
+        self.refresh_packages_all(false, window, cx);
     }
 
     pub(super) fn packages_page(&self, cx: &Context<Self>) -> Div {
@@ -969,99 +1450,237 @@ impl Workstation {
             } => (copy::data_origin_live_saved(en), kit::Tone::Success),
         };
 
-        let has_writable_env = state.installations.iter().any(|i| i.npm_bin.is_some());
-        let busy_any = state.querying || state.mutating;
+        let total_npm_pkgs: usize = state.installations.iter().map(|i| i.package_count).sum();
 
-        let header = kit::surface_card(cx)
-            .p_4()
+        // 顶部紧凑提供者工作区栏：后续新增 cargo / vcpkg / winget 时直接追加 Tab。
+        let provider_header = h_flex()
+            .justify_between()
+            .items_center()
             .gap_3()
+            .flex_wrap()
             .child(
                 h_flex()
-                    .justify_between()
                     .items_center()
                     .gap_3()
-                    .flex_wrap()
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .font_family(crate::theme::display_font_family(cx))
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.foreground)
-                                    .child(title),
-                            )
-                            .child(
-                                kit::StatusPill::new("packages-mgr-pill", "npm")
-                                    .tone(kit::Tone::Info),
-                            )
-                            .child(
-                                kit::StatusPill::new("packages-origin-pill", origin_label)
-                                    .tone(origin_tone),
-                            )
-                            .when_some(state.last_updated.as_ref(), |row, ts| {
-                                row.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(t.muted_foreground)
-                                        .child(format!("{ts} UTC")),
-                                )
-                            }),
+                        div()
+                            .font_family(crate::theme::display_font_family(cx))
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.foreground)
+                            .child(title),
                     )
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                Button::new("packages-install-btn")
-                                    .primary()
-                                    .small()
-                                    .icon(Icon::new(Glyph::Plus).small())
-                                    .label(copy::pkg_install_btn(en))
-                                    .disabled(!self.ready || !has_writable_env || busy_any)
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.open_install_package_dialog(w, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("packages-outdated-btn")
-                                    .outline()
-                                    .small()
-                                    .icon(Icon::new(Glyph::CircleArrowUp).small())
-                                    .label(if state.checking_outdated {
-                                        copy::pkg_checking_updates(en)
-                                    } else {
-                                        copy::pkg_check_updates_btn(en)
-                                    })
-                                    .disabled(
-                                        !self.ready
-                                            || !has_writable_env
-                                            || state.checking_outdated
-                                            || state.mutating,
-                                    )
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.check_packages_outdated(w, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("packages-refresh-btn")
-                                    .outline()
-                                    .small()
-                                    .icon(Icon::new(Glyph::RotateCw).small())
-                                    .label(copy::pkg_refresh_btn(en))
-                                    .disabled(!self.ready || state.loading || busy_any)
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.refresh_packages_all(true, w, cx);
-                                    })),
-                            ),
+                        TabBar::new("packages-provider-tabs")
+                            .segmented()
+                            .small()
+                            .selected_index(match state.active_provider {
+                                PackageProviderId::Npm => 0,
+                            })
+                            .child(copy::pkg_provider_npm_tab(total_npm_pkgs))
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                if *ix == 0 {
+                                    this.packages.active_provider = PackageProviderId::Npm;
+                                    cx.notify();
+                                }
+                            })),
                     ),
             )
-            .child(self.render_installations_strip(cx));
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        kit::StatusPill::new("packages-origin-pill", origin_label)
+                            .tone(origin_tone),
+                    )
+                    .when_some(state.last_updated.as_ref(), |row, ts| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child(format!("{ts} UTC")),
+                        )
+                    }),
+            );
 
-        let mut root = v_flex().flex_1().min_h_0().gap_3().child(header);
+        let body = match state.active_provider {
+            PackageProviderId::Npm => self.render_npm_provider_workspace(cx),
+        };
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .child(provider_header)
+            .child(body)
+    }
+
+    fn render_npm_provider_workspace(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let en = self.prefs.english;
+        let state = &self.packages;
+
+        let has_writable_env = state.installations.iter().any(|i| i.npm_bin.is_some());
+        let busy_any = state.querying || state.mutating;
+        let checked_visible = state.visible_checked_items(en);
+        let has_checked = !checked_visible.is_empty();
+
+        // 搜索 / 筛选 / 主操作（或批量操作）统一工具栏。
+        let toolbar = h_flex()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .flex_wrap()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2p5()
+                    .flex_wrap()
+                    .child(
+                        div().w(rems(18.)).max_w_full().child(
+                            Input::new(&state.search_input)
+                                .small()
+                                .cleanable(true)
+                                .prefix(
+                                    Icon::new(Glyph::Search)
+                                        .small()
+                                        .text_color(t.muted_foreground),
+                                ),
+                        ),
+                    )
+                    .child(
+                        TabBar::new("packages-filter-tabs")
+                            .segmented()
+                            .small()
+                            .selected_index(if state.outdated_only { 1 } else { 0 })
+                            .child(copy::pkg_filter_all(en))
+                            .child(copy::pkg_filter_outdated(state.outdated_count(), en))
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                let want_outdated = *ix == 1;
+                                if this.packages.outdated_only != want_outdated {
+                                    this.packages.outdated_only = want_outdated;
+                                    this.packages.rebuild_visible_table(this.prefs.english, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(if has_checked {
+                let count = checked_visible.len();
+                let up_items = checked_visible.clone();
+                let un_items = checked_visible;
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        kit::StatusPill::new(
+                            "packages-selected-pill",
+                            copy::pkg_selected_count(count, en),
+                        )
+                        .tone(kit::Tone::Info),
+                    )
+                    .child(
+                        Button::new("packages-batch-upgrade-btn")
+                            .outline()
+                            .small()
+                            .icon(Icon::new(Glyph::ArrowUp).small())
+                            .label(copy::pkg_batch_upgrade_btn(count, en))
+                            .disabled(!self.ready || state.mutating)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.open_batch_mutation_dialog(
+                                    PackageMutationKind::Upgrade,
+                                    up_items.clone(),
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("packages-batch-uninstall-btn")
+                            .danger()
+                            .small()
+                            .icon(Icon::new(Glyph::Trash).small())
+                            .label(copy::pkg_batch_uninstall_btn(count, en))
+                            .disabled(!self.ready || state.mutating)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.open_batch_mutation_dialog(
+                                    PackageMutationKind::Uninstall,
+                                    un_items.clone(),
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("packages-clear-selection-btn")
+                            .ghost()
+                            .small()
+                            .label(copy::pkg_clear_selection(en))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.packages.checked_row_ids.clear();
+                                this.packages.rebuild_visible_table(this.prefs.english, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("packages-install-btn")
+                            .primary()
+                            .small()
+                            .icon(Icon::new(Glyph::Plus).small())
+                            .label(copy::pkg_install_btn(en))
+                            .disabled(!self.ready || !has_writable_env || busy_any)
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.open_install_package_dialog(w, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("packages-outdated-btn")
+                            .outline()
+                            .small()
+                            .icon(Icon::new(Glyph::CircleArrowUp).small())
+                            .label(if state.checking_outdated {
+                                copy::pkg_checking_updates(en)
+                            } else {
+                                copy::pkg_check_updates_btn(en)
+                            })
+                            .disabled(
+                                !self.ready
+                                    || !has_writable_env
+                                    || state.checking_outdated
+                                    || state.mutating,
+                            )
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.check_packages_outdated(w, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("packages-refresh-btn")
+                            .outline()
+                            .small()
+                            .icon(Icon::new(Glyph::RotateCw).small())
+                            .label(copy::pkg_refresh_btn(en))
+                            .disabled(!self.ready || state.loading || busy_any)
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.refresh_packages_all(true, w, cx);
+                            })),
+                    )
+                    .into_any_element()
+            });
+
+        let mut root = v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .child(self.render_installations_strip(cx))
+            .child(toolbar);
 
         if state.mutating {
             root = root.child(kit::StatusBanner::new(
@@ -1161,57 +1780,10 @@ impl Workstation {
                     ));
                 }
 
-                // 搜索框 + 全部/可升级筛选栏。
-                let filter_bar = h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .flex_wrap()
-                    .child(
-                        div().w(rems(18.)).max_w_full().child(
-                            Input::new(&state.search_input)
-                                .small()
-                                .cleanable(true)
-                                .prefix(
-                                    Icon::new(Glyph::Search)
-                                        .small()
-                                        .text_color(t.muted_foreground),
-                                ),
-                        ),
-                    )
-                    .child(
-                        TabBar::new("packages-filter-tabs")
-                            .segmented()
-                            .small()
-                            .selected_index(if state.outdated_only { 1 } else { 0 })
-                            .child(copy::pkg_filter_all(en))
-                            .child(copy::pkg_filter_outdated(state.outdated_count(), en))
-                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                let want_outdated = *ix == 1;
-                                if this.packages.outdated_only != want_outdated {
-                                    this.packages.outdated_only = want_outdated;
-                                    this.packages.rebuild_visible_table(this.prefs.english, cx);
-                                    cx.notify();
-                                }
-                            })),
-                    );
-                root = root.child(filter_bar);
-
-                // 渲染 Schema 中的表格（忽略重复的默认刷新按钮工具栏，主操作已收口于顶部）。
-                for (ix, node) in schema.children.iter().enumerate() {
+                for node in &schema.children {
                     if let UiNode::Table(table) = node {
                         root = root.child(self.render_schema_table(table, cx));
-                    } else if let UiNode::Text(_) = node {
-                        root = root.child(self.render_schema_node(node, ix, cx));
-                    } else if let UiNode::Toolbar(tb) = node
-                        && tb.children.iter().any(|c| matches!(c, UiNode::Table(_)))
-                    {
-                        root = root.child(self.render_schema_node(node, ix, cx));
                     }
-                }
-
-                if let Some(bar) = self.render_selected_package_bar(cx) {
-                    root = root.child(bar);
                 }
                 root
             }
@@ -1224,7 +1796,7 @@ impl Workstation {
         let state = &self.packages;
 
         if state.installations.is_empty() {
-            return v_flex().gap_1().child(
+            return kit::surface_card(cx).px_4().py_2p5().child(
                 div()
                     .text_xs()
                     .text_color(t.muted_foreground)
@@ -1282,41 +1854,65 @@ impl Workstation {
             }));
 
         let path_summary = match active_inst {
-            Some(inst) => h_flex()
-                .items_center()
-                .gap_3()
-                .flex_wrap()
-                .text_xs()
-                .text_color(t.muted_foreground)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(Icon::new(Glyph::Terminal).xsmall())
-                        .child(div().font_family(t.mono_font_family.clone()).child(format!(
-                            "{}: {}",
-                            copy::pkg_npm_path_label(en),
-                            inst.npm_bin.as_deref().unwrap_or(copy::unknown_value(en))
-                        ))),
-                )
-                .when_some(inst.node_bin.as_ref(), |row, node_bin| {
-                    row.child(
-                        div()
-                            .font_family(t.mono_font_family.clone())
-                            .child(format!("{}: {node_bin}", copy::pkg_node_path_label(en))),
+            Some(inst) => {
+                let dir_to_open = inst.global_node_modules.clone();
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .flex_wrap()
+                    .text_xs()
+                    .text_color(t.muted_foreground)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(Icon::new(Glyph::Terminal).xsmall())
+                                    .child(div().font_family(t.mono_font_family.clone()).child(
+                                        format!(
+                                                "{}: {}",
+                                                copy::pkg_npm_path_label(en),
+                                                inst.npm_bin
+                                                    .as_deref()
+                                                    .unwrap_or(copy::unknown_value(en))
+                                            ),
+                                    )),
+                            )
+                            .when_some(inst.node_bin.as_ref(), |row, node_bin| {
+                                row.child(div().font_family(t.mono_font_family.clone()).child(
+                                    format!("{}: {node_bin}", copy::pkg_node_path_label(en)),
+                                ))
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(Icon::new(Glyph::FolderOpen).xsmall())
+                                    .child(div().font_family(t.mono_font_family.clone()).child(
+                                        format!(
+                                            "{}: {}",
+                                            copy::pkg_prefix_path_label(en),
+                                            inst.global_node_modules
+                                        ),
+                                    )),
+                            ),
                     )
-                })
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(Icon::new(Glyph::FolderOpen).xsmall())
-                        .child(div().font_family(t.mono_font_family.clone()).child(format!(
-                            "{}: {}",
-                            copy::pkg_prefix_path_label(en),
-                            inst.global_node_modules
-                        ))),
-                ),
+                    .child(
+                        Button::new("pkg-env-open-dir")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(Glyph::FolderOpen).xsmall())
+                            .label(copy::pkg_menu_open_location(en))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.open_package_location(dir_to_open.clone(), w, cx);
+                            })),
+                    )
+            }
             None => h_flex()
                 .items_center()
                 .gap_2()
@@ -1330,198 +1926,12 @@ impl Workstation {
                 )),
         };
 
-        v_flex().gap_2().child(pills).child(path_summary)
-    }
-
-    fn render_selected_package_bar(&self, cx: &Context<Self>) -> Option<Div> {
-        let t = cx.theme();
-        let en = self.prefs.english;
-        let state = &self.packages;
-        let sel_id = state.selected_row_id.as_ref()?;
-        let row = state.table_state.read(cx).delegate().row_by_id(sel_id)?;
-
-        let (name, _) = format_cell_value(row.cells.get("name"), copy::unknown_value(en));
-        let (version, _) = format_cell_value(row.cells.get("version"), copy::unknown_value(en));
-        let (install_path, _) =
-            format_cell_value(row.cells.get("install_path"), copy::unknown_value(en));
-        let npm_bin = row
-            .cells
-            .get("npm_bin")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let installation_id = row
-            .cells
-            .get("installation_id")
-            .or_else(|| row.cells.get("runtime_id"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let latest_ver = state
-            .outdated_map
-            .get(&(installation_id.clone(), name.clone()))
-            .cloned();
-
-        let can_mutate = npm_bin.is_some() && !state.mutating;
-        let upgrade_label = match latest_ver.as_deref() {
-            Some(ver) => copy::pkg_upgrade_to_btn(ver, en),
-            None => copy::pkg_upgrade_btn(en).to_owned(),
-        };
-
-        let npm_for_up = npm_bin.clone();
-        let name_for_up = name.clone();
-        let ver_for_up = version.clone();
-        let latest_for_up = latest_ver.clone();
-        let inst_for_up = installation_id.clone();
-
-        let npm_for_un = npm_bin.clone();
-        let name_for_un = name.clone();
-        let ver_for_un = version.clone();
-        let inst_for_un = installation_id.clone();
-
-        Some(
-            kit::surface_card(cx).px_4().py_3().child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_4()
-                    .flex_wrap()
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .min_w_0()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_sm()
-                                            .text_color(t.foreground)
-                                            .child(name),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(t.mono_font_family.clone())
-                                            .text_xs()
-                                            .text_color(t.muted_foreground)
-                                            .child(version),
-                                    )
-                                    .when_some(latest_ver, |row_el, ver| {
-                                        row_el.child(
-                                            kit::StatusPill::new(
-                                                "sel-pkg-upgrade-pill",
-                                                format!("↑ {ver}"),
-                                            )
-                                            .tone(kit::Tone::Warning),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .font_family(t.mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(t.muted_foreground)
-                                    .truncate()
-                                    .child(if npm_bin.is_some() {
-                                        install_path
-                                    } else {
-                                        copy::pkg_missing_npm_bin(en).to_owned()
-                                    }),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("sel-pkg-upgrade-btn")
-                                    .outline()
-                                    .small()
-                                    .icon(Icon::new(Glyph::ArrowUp).small())
-                                    .label(upgrade_label)
-                                    .disabled(!can_mutate)
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        if let Some(ref bin) = npm_for_up {
-                                            this.open_upgrade_package_dialog(
-                                                name_for_up.clone(),
-                                                ver_for_up.clone(),
-                                                latest_for_up.clone(),
-                                                inst_for_up.clone(),
-                                                bin.clone(),
-                                                w,
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("sel-pkg-uninstall-btn")
-                                    .danger()
-                                    .small()
-                                    .icon(Icon::new(Glyph::Trash).small())
-                                    .label(copy::pkg_uninstall_btn(en))
-                                    .disabled(!can_mutate)
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        if let Some(ref bin) = npm_for_un {
-                                            this.open_uninstall_package_dialog(
-                                                name_for_un.clone(),
-                                                ver_for_un.clone(),
-                                                inst_for_un.clone(),
-                                                bin.clone(),
-                                                w,
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            ),
-                    ),
-            ),
-        )
-    }
-
-    fn render_schema_node(&self, node: &UiNode, index: usize, cx: &Context<Self>) -> AnyElement {
-        let t = cx.theme();
-        match node {
-            UiNode::Toolbar(toolbar) => h_flex()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .children(
-                    toolbar
-                        .children
-                        .iter()
-                        .enumerate()
-                        .map(|(child_ix, child)| {
-                            self.render_schema_node(child, index * 100 + child_ix + 1, cx)
-                        }),
-                )
-                .into_any_element(),
-            UiNode::Button(button) => {
-                let id = SharedString::from(format!("schema-btn-{}-{index}", button.id));
-                let is_refresh = button.action == "packages.refresh";
-                let mut el = Button::new(id)
-                    .outline()
-                    .small()
-                    .label(button.label.clone());
-                if is_refresh {
-                    el = el
-                        .icon(Icon::new(Glyph::RotateCw).small())
-                        .disabled(!self.ready || self.packages.loading || self.packages.querying)
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            this.refresh_packages_all(true, w, cx);
-                        }));
-                }
-                el.into_any_element()
-            }
-            UiNode::Text(text) => div()
-                .text_xs()
-                .text_color(t.muted_foreground)
-                .child(text.content.clone())
-                .into_any_element(),
-            UiNode::Table(table) => self.render_schema_table(table, cx).into_any_element(),
-        }
+        kit::surface_card(cx)
+            .px_4()
+            .py_3()
+            .gap_2()
+            .child(pills)
+            .child(path_summary)
     }
 
     fn render_schema_table(&self, table: &TableNode, cx: &Context<Self>) -> Div {
@@ -1535,7 +1945,7 @@ impl Workstation {
         };
         kit::surface_card(cx)
             .flex_1()
-            .min_h(px(220.))
+            .min_h(px(260.))
             .child(
                 h_flex()
                     .px_4()
@@ -1556,9 +1966,9 @@ impl Workstation {
             .child(
                 div().flex_1().min_h_0().child(
                     DataTable::new(&self.packages.table_state)
+                        .header_row_height(px(38.))
                         .stripe(true)
-                        .bordered(true)
-                        .small(),
+                        .bordered(false),
                 ),
             )
     }
@@ -1588,6 +1998,7 @@ mod tests {
             },
         ];
         let mut delegate = DynamicTableDelegate::new(
+            None,
             vec![TableColumn {
                 key: "name".to_owned(),
                 title: "软件名称".to_owned(),
@@ -1612,7 +2023,11 @@ mod tests {
                 },
             ],
             reordered,
+            HashSet::new(),
+            HashMap::new(),
             SharedString::from("未知"),
+            false,
+            false,
             Some("npm:global:typescript"),
         );
         assert_eq!(next_ix, Some(1));
@@ -1622,9 +2037,71 @@ mod tests {
         let removed_ix = delegate.apply_update(
             delegate.columns.clone(),
             vec![initial_rows[1].clone()],
+            HashSet::new(),
+            HashMap::new(),
             SharedString::from("未知"),
+            false,
+            false,
             Some("npm:global:typescript"),
         );
         assert_eq!(removed_ix, None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn filter_visible_rows_excludes_hidden_items_by_env_search_and_outdated() {
+        let rows = vec![
+            TableRow {
+                id: "a".to_owned(),
+                cells: json!({
+                    "id": "a",
+                    "installation_id": "node:20",
+                    "name": "typescript",
+                    "version": "5.8.2",
+                    "install_path": "C:/n20/ts"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+            TableRow {
+                id: "b".to_owned(),
+                cells: json!({
+                    "id": "b",
+                    "installation_id": "node:22",
+                    "name": "pnpm",
+                    "version": "10.6.0",
+                    "install_path": "C:/n22/pnpm"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+        ];
+        let mut outdated = HashMap::new();
+        outdated.insert(
+            ("node:20".to_owned(), "typescript".to_owned()),
+            "5.9.0".to_owned(),
+        );
+
+        let env_filtered =
+            filter_visible_rows(&rows, Some("node:22"), "", false, true, &outdated, false);
+        assert_eq!(env_filtered.len(), 1);
+        assert_eq!(env_filtered[0].id, "b");
+
+        let outdated_filtered = filter_visible_rows(&rows, None, "", true, true, &outdated, false);
+        assert_eq!(outdated_filtered.len(), 1);
+        assert_eq!(outdated_filtered[0].id, "a");
+        assert_eq!(
+            outdated_filtered[0]
+                .cells
+                .get("latest")
+                .and_then(Value::as_str),
+            Some("↑ 5.9.0")
+        );
+
+        let search_filtered =
+            filter_visible_rows(&rows, None, "pnp", false, false, &outdated, false);
+        assert_eq!(search_filtered.len(), 1);
+        assert_eq!(search_filtered[0].id, "b");
     }
 }

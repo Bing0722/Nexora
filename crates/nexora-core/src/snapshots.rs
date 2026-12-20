@@ -135,6 +135,54 @@ pub struct PackageMutationRequest {
     pub target_version: Option<String>,
 }
 
+/// 批量写操作中的单个目标包条目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageBatchMutationItem {
+    /// 目标 npm 安装环境标识。
+    pub installation_id: String,
+    /// 目标 `npm` 可执行文件路径。
+    pub npm_bin: String,
+    /// 包名。
+    pub name: String,
+    /// 升级目标版本（卸载时忽略）。
+    pub target_version: Option<String>,
+}
+
+/// 安全打开本地目录（校验目录存在后直接拉起文件管理器，禁止拼接 shell）。
+pub fn open_local_directory(path: &std::path::Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("目录路径为空".to_owned());
+    }
+    let meta = std::fs::metadata(path).map_err(|err| format!("无法访问目录：{err}"))?;
+    if !meta.is_dir() {
+        return Err("目标路径不是文件夹".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map_err(|err| format!("无法打开资源管理器：{err}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|err| format!("无法打开目录：{err}"))?;
+        Ok(())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|err| format!("无法打开目录：{err}"))?;
+        Ok(())
+    }
+}
+
 /// 快照存储层错误分类（区分可重试、只读、损坏、未来版本与迁移失败）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotStorageError {
@@ -258,6 +306,21 @@ pub enum PackageHostEvent {
         /// 结果摘要或错误。
         result: Result<String, PackageQueryError>,
     },
+    /// 批量升级或批量卸载完成。
+    BatchMutationFinished {
+        /// 请求代次号。
+        generation: u64,
+        /// 批量操作类型。
+        kind: PackageMutationKind,
+        /// 总目标数。
+        total: usize,
+        /// 成功数。
+        succeeded: usize,
+        /// 失败条目 `(包名, 错误说明)`。
+        failed: Vec<(String, String)>,
+        /// 成功条目的 `(installation_id, name)` 键，供 UI 精确清理勾选与旧升级角标。
+        succeeded_keys: Vec<(String, String)>,
+    },
 }
 
 /// 注入给后台宿主线程的软件包操作执行器契约。
@@ -300,6 +363,11 @@ enum HostRequest {
     Mutate {
         generation: u64,
         request: PackageMutationRequest,
+    },
+    BatchMutate {
+        generation: u64,
+        kind: PackageMutationKind,
+        items: Vec<PackageBatchMutationItem>,
     },
 }
 
@@ -389,6 +457,23 @@ impl PackagesHost {
         })
     }
 
+    /// 非阻塞提交一次已获用户确认的批量升级或批量卸载请求。
+    pub fn request_batch_mutation(
+        &self,
+        generation: u64,
+        kind: PackageMutationKind,
+        items: Vec<PackageBatchMutationItem>,
+    ) -> Result<(), PackageQueryError> {
+        if items.is_empty() {
+            return Err(PackageQueryError::Failed("未选择任何软件包".to_owned()));
+        }
+        self.send(HostRequest::BatchMutate {
+            generation,
+            kind,
+            items,
+        })
+    }
+
     fn send(&self, req: HostRequest) -> Result<(), PackageQueryError> {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(PackageQueryError::ShuttingDown);
@@ -471,6 +556,49 @@ pub fn start_packages_host(
                             target: request.target,
                             installation_id: request.installation_id,
                             result,
+                        }
+                    }
+                    HostRequest::BatchMutate {
+                        generation,
+                        kind,
+                        items,
+                    } => {
+                        let total = items.len();
+                        let mut succeeded = 0usize;
+                        let mut failed = Vec::new();
+                        let mut succeeded_keys = Vec::new();
+                        for (idx, item) in items.iter().enumerate() {
+                            if worker_stopping.load(Ordering::Acquire) {
+                                for remain in &items[idx..] {
+                                    failed.push((remain.name.clone(), "宿主正在关停".to_owned()));
+                                }
+                                break;
+                            }
+                            let req = PackageMutationRequest {
+                                kind,
+                                installation_id: item.installation_id.clone(),
+                                npm_bin: item.npm_bin.clone(),
+                                target: item.name.clone(),
+                                target_version: item.target_version.clone(),
+                            };
+                            match worker_exec.run_mutation(&req, DEFAULT_MUTATION_TIMEOUT) {
+                                Ok(_) => {
+                                    succeeded += 1;
+                                    succeeded_keys
+                                        .push((item.installation_id.clone(), item.name.clone()));
+                                }
+                                Err(err) => {
+                                    failed.push((item.name.clone(), err.to_string()));
+                                }
+                            }
+                        }
+                        PackageHostEvent::BatchMutationFinished {
+                            generation,
+                            kind,
+                            total,
+                            succeeded,
+                            failed,
+                            succeeded_keys,
                         }
                     }
                 };
@@ -602,5 +730,74 @@ mod tests {
             "关停应在有界时间内结束，实际 {:?}",
             start.elapsed()
         );
+    }
+
+    struct PartialBatchExecutor;
+
+    impl PackageQueryExecutor for PartialBatchExecutor {
+        fn query_packages(
+            &self,
+            _generation: u64,
+            _timeout: Duration,
+        ) -> Result<PackageSnapshot, PackageQueryError> {
+            Err(PackageQueryError::ServiceUnavailable)
+        }
+
+        fn run_mutation(
+            &self,
+            request: &PackageMutationRequest,
+            _timeout: Duration,
+        ) -> Result<String, PackageQueryError> {
+            if request.target == "bad-pkg" {
+                Err(PackageQueryError::Failed("permission denied".to_owned()))
+            } else {
+                Ok("ok".to_owned())
+            }
+        }
+
+        fn shutdown(&self, _grace: Duration) {}
+    }
+
+    #[test]
+    fn host_bridge_aggregates_partial_batch_mutation_results() {
+        let (host, events, worker) = start_packages_host(PartialBatchExecutor).unwrap();
+        let items = vec![
+            PackageBatchMutationItem {
+                installation_id: "node:20".to_owned(),
+                npm_bin: "npm.cmd".to_owned(),
+                name: "typescript".to_owned(),
+                target_version: Some("5.9.0".to_owned()),
+            },
+            PackageBatchMutationItem {
+                installation_id: "node:20".to_owned(),
+                npm_bin: "npm.cmd".to_owned(),
+                name: "bad-pkg".to_owned(),
+                target_version: None,
+            },
+        ];
+        host.request_batch_mutation(7, PackageMutationKind::Upgrade, items)
+            .unwrap();
+        let PackageHostEvent::BatchMutationFinished {
+            generation,
+            kind,
+            total,
+            succeeded,
+            failed,
+            succeeded_keys,
+        } = events.recv_blocking().unwrap()
+        else {
+            panic!("预期 BatchMutationFinished");
+        };
+        assert_eq!(generation, 7);
+        assert_eq!(kind, PackageMutationKind::Upgrade);
+        assert_eq!(total, 2);
+        assert_eq!(succeeded, 1);
+        assert_eq!(
+            succeeded_keys,
+            vec![("node:20".to_owned(), "typescript".to_owned())]
+        );
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, "bad-pkg");
+        worker.shutdown(Duration::from_millis(200)).unwrap();
     }
 }

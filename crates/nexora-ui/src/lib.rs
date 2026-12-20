@@ -543,6 +543,23 @@ impl Workstation {
                 self.handle_mutation_finished(kind, target, installation_id, result, window, cx);
                 cx.notify();
             }
+            PackageHostEvent::BatchMutationFinished {
+                total,
+                succeeded,
+                failed,
+                succeeded_keys,
+                ..
+            } => {
+                self.handle_batch_mutation_finished(
+                    total,
+                    succeeded,
+                    failed,
+                    succeeded_keys,
+                    window,
+                    cx,
+                );
+                cx.notify();
+            }
         }
     }
 
