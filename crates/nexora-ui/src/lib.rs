@@ -16,9 +16,9 @@ use gpui_kit::{
     *,
 };
 use nexora_core::{
-    Command, Commands, Event, Job, PACKAGE_PROVIDER_NPM, PACKAGE_PROVIDER_PNPM, PackageHostEvent,
-    PackageQueryResult, PackagesHost, Page, Preferences, Receipt, Receiver, Release, ThemePreset,
-    Updates, validate_proxy_url,
+    Command, Commands, Event, Job, PACKAGE_PROVIDER_CARGO, PACKAGE_PROVIDER_NPM,
+    PACKAGE_PROVIDER_PNPM, PackageHostEvent, PackageQueryResult, PackagesHost, Page, Preferences,
+    Receipt, Receiver, Release, ThemePreset, Updates, validate_proxy_url,
 };
 use settings::SettingsSection;
 use std::{
@@ -415,6 +415,11 @@ impl Workstation {
                             window,
                             cx,
                         );
+                        self.send(
+                            Command::Run(Job::LoadPackageSnapshot(PACKAGE_PROVIDER_CARGO)),
+                            window,
+                            cx,
+                        );
                         let pkg_mgr_enabled =
                             self.prefs.is_plugin_enabled("nexora.package-manager");
                         if pkg_mgr_enabled
@@ -434,6 +439,17 @@ impl Workstation {
                         {
                             self.refresh_provider_packages(
                                 schema_view::PackageProviderId::Pnpm,
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                        if pkg_mgr_enabled
+                            && self.prefs.is_plugin_enabled("nexora.provider-cargo")
+                            && !self.packages.cargo.has_live_scanned
+                        {
+                            self.refresh_provider_packages(
+                                schema_view::PackageProviderId::Cargo,
                                 false,
                                 window,
                                 cx,

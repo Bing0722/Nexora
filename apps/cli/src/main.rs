@@ -18,6 +18,7 @@ use nexora_plugin_runtime::{
     SystemNodeProbe,
 };
 use nexora_protocol::{PROTOCOL_VERSION, UI_SCHEMA_VERSION};
+use nexora_provider_cargo::{CargoProviderPlugin, PLUGIN_ID as CARGO_PLUGIN_ID};
 use nexora_provider_npm::{NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
 use nexora_provider_pnpm::{PLUGIN_ID as PNPM_PLUGIN_ID, PnpmProviderPlugin};
 use nexora_runtime_builtin::{BuiltinRuntime, TrustedPackagesModule, TrustedRuntimeStubModule};
@@ -62,6 +63,8 @@ fn build_live_host(path_dirs: Vec<PathBuf>, no_runtime: bool) -> Result<PluginHo
                 "provider.npm.outdated".to_owned(),
                 "provider.pnpm.list".to_owned(),
                 "provider.pnpm.outdated".to_owned(),
+                "provider.cargo.list".to_owned(),
+                "provider.cargo.outdated".to_owned(),
             ],
             views: vec![ViewContribution {
                 id: VIEW_PACKAGES.to_owned(),
@@ -154,6 +157,38 @@ fn build_live_host(path_dirs: Vec<PathBuf>, no_runtime: bool) -> Result<PluginHo
         PnpmProviderPlugin::default()
     };
     builtin.register_handler(PNPM_PLUGIN_ID, Arc::new(pnpm_plugin));
+
+    registry
+        .register(PluginManifest {
+            id: CARGO_PLUGIN_ID.to_owned(),
+            name: "Cargo Provider".to_owned(),
+            version: "0.1.0".to_owned(),
+            kind: PluginKind::Provider,
+            protocol: PROTOCOL_VERSION,
+            ui_schema: UI_SCHEMA_VERSION,
+            runtime: RuntimeKind::Builtin,
+            activation_events: vec!["onService:provider.cargo.list".to_owned()],
+            allowed_services: vec!["env.path.resolve".to_owned()],
+            views: Vec::new(),
+            commands: Vec::new(),
+            services: vec![
+                ServiceContribution {
+                    id: "provider.cargo.list".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.cargo.outdated".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+            ],
+        })
+        .map_err(|err| format!("注册 cargo Provider 失败：{err}"))?;
+    let cargo_plugin = if path_dirs.is_empty() {
+        CargoProviderPlugin::system()
+    } else {
+        CargoProviderPlugin::default()
+    };
+    builtin.register_handler(CARGO_PLUGIN_ID, Arc::new(cargo_plugin));
 
     let using_fixed_paths = !path_dirs.is_empty();
     let env_plugin = if using_fixed_paths {

@@ -1,6 +1,6 @@
 //! Nexora 软件包管理业务插件（`nexora.package-manager`）。
 //!
-//! 仅通过宿主路由调用 `provider.npm.*` / `provider.pnpm.*`，不直接链接任何 Provider 实现。
+//! 仅通过宿主路由调用 `provider.npm.*` / `provider.pnpm.*` / `provider.cargo.*`，不直接链接任何 Provider 实现。
 
 use nexora_sdk::nexora_protocol::{
     PROTOCOL_VERSION, RpcError, ServiceDescriptor, ServiceInvokeParams, UI_SCHEMA_VERSION,
@@ -44,6 +44,7 @@ impl PluginHandler for PackageManagerPlugin {
                     permissions: vec![
                         "provider.npm.list".to_owned(),
                         "provider.pnpm.list".to_owned(),
+                        "provider.cargo.list".to_owned(),
                     ],
                 },
                 ServiceDescriptor {
@@ -52,6 +53,7 @@ impl PluginHandler for PackageManagerPlugin {
                     permissions: vec![
                         "provider.npm.outdated".to_owned(),
                         "provider.pnpm.outdated".to_owned(),
+                        "provider.cargo.outdated".to_owned(),
                     ],
                 },
                 ServiceDescriptor {
@@ -60,6 +62,7 @@ impl PluginHandler for PackageManagerPlugin {
                     permissions: vec![
                         "provider.npm.install".to_owned(),
                         "provider.pnpm.install".to_owned(),
+                        "provider.cargo.install".to_owned(),
                     ],
                 },
                 ServiceDescriptor {
@@ -68,6 +71,7 @@ impl PluginHandler for PackageManagerPlugin {
                     permissions: vec![
                         "provider.npm.uninstall".to_owned(),
                         "provider.pnpm.uninstall".to_owned(),
+                        "provider.cargo.uninstall".to_owned(),
                     ],
                 },
                 ServiceDescriptor {
@@ -76,6 +80,7 @@ impl PluginHandler for PackageManagerPlugin {
                     permissions: vec![
                         "provider.npm.upgrade".to_owned(),
                         "provider.pnpm.upgrade".to_owned(),
+                        "provider.cargo.upgrade".to_owned(),
                     ],
                 },
             ],
@@ -110,6 +115,7 @@ impl PluginHandler for PackageManagerPlugin {
         let prefix = match provider {
             "npm" => "provider.npm",
             "pnpm" => "provider.pnpm",
+            "cargo" => "provider.cargo",
             _ => {
                 return Err(RpcError::invalid_params(
                     format!("不支持的软件包提供者：{provider}"),

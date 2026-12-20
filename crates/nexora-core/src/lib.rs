@@ -12,11 +12,11 @@ pub use registry::{
 };
 pub use releases::{REPOSITORY, Release, ReleaseInfo, UpdateWorker, Updates, start_updates};
 pub use snapshots::{
-    DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, NpmInstallation, PACKAGE_PROVIDER_NPM,
-    PACKAGE_PROVIDER_PNPM, PackageBatchMutationItem, PackageHostEvent, PackageMutationKind,
-    PackageMutationRequest, PackageOutdatedEntry, PackageQueryError, PackageQueryExecutor,
-    PackageQueryResult, PackageSnapshot, PackagesHost, PackagesHostWorker, PluginRuntimeInfo,
-    SnapshotStorageError, open_local_directory, start_packages_host,
+    DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, NpmInstallation, PACKAGE_PROVIDER_CARGO,
+    PACKAGE_PROVIDER_NPM, PACKAGE_PROVIDER_PNPM, PackageBatchMutationItem, PackageHostEvent,
+    PackageMutationKind, PackageMutationRequest, PackageOutdatedEntry, PackageQueryError,
+    PackageQueryExecutor, PackageQueryResult, PackageSnapshot, PackagesHost, PackagesHostWorker,
+    PluginRuntimeInfo, SnapshotStorageError, open_local_directory, start_packages_host,
 };
 use std::{collections::BTreeMap, io, thread, time::SystemTime};
 pub use updater::{PendingInstall, UpdateFailure, cleanup_stale_updates};

@@ -46,15 +46,17 @@ pub(super) enum PackageProviderId {
     #[default]
     Npm,
     Pnpm,
+    Cargo,
 }
 
 impl PackageProviderId {
-    pub(super) const ALL: [Self; 2] = [Self::Npm, Self::Pnpm];
+    pub(super) const ALL: [Self; 3] = [Self::Npm, Self::Pnpm, Self::Cargo];
 
     pub(super) const fn id(self) -> &'static str {
         match self {
             Self::Npm => nexora_core::PACKAGE_PROVIDER_NPM,
             Self::Pnpm => nexora_core::PACKAGE_PROVIDER_PNPM,
+            Self::Cargo => nexora_core::PACKAGE_PROVIDER_CARGO,
         }
     }
 
@@ -62,6 +64,7 @@ impl PackageProviderId {
         match self {
             Self::Npm => "nexora.provider-npm",
             Self::Pnpm => "nexora.provider-pnpm",
+            Self::Cargo => "nexora.provider-cargo",
         }
     }
 
@@ -69,6 +72,7 @@ impl PackageProviderId {
         match plugin_id {
             "nexora.provider-npm" => Some(Self::Npm),
             "nexora.provider-pnpm" => Some(Self::Pnpm),
+            "nexora.provider-cargo" => Some(Self::Cargo),
             _ => None,
         }
     }
@@ -77,12 +81,14 @@ impl PackageProviderId {
         match self {
             Self::Npm => "npm",
             Self::Pnpm => "pnpm",
+            Self::Cargo => "cargo",
         }
     }
 
     pub(super) fn from_source(source: &str) -> Self {
         match source {
             nexora_core::PACKAGE_PROVIDER_PNPM => Self::Pnpm,
+            nexora_core::PACKAGE_PROVIDER_CARGO => Self::Cargo,
             _ => Self::Npm,
         }
     }
@@ -91,6 +97,7 @@ impl PackageProviderId {
         match self {
             Self::Npm => format!("npm install -g {spec}"),
             Self::Pnpm => format!("pnpm add -g {spec}"),
+            Self::Cargo => format!("cargo install {spec}"),
         }
     }
 
@@ -98,6 +105,13 @@ impl PackageProviderId {
         match self {
             Self::Npm => format!("npm install -g {name}@{target}"),
             Self::Pnpm => format!("pnpm add -g {name}@{target}"),
+            Self::Cargo => {
+                if target == "latest" {
+                    format!("cargo install --force {name}")
+                } else {
+                    format!("cargo install --force --version {target} {name}")
+                }
+            }
         }
     }
 
@@ -105,6 +119,7 @@ impl PackageProviderId {
         match self {
             Self::Npm => format!("npm uninstall -g {name}"),
             Self::Pnpm => format!("pnpm remove -g {name}"),
+            Self::Cargo => format!("cargo uninstall {name}"),
         }
     }
 }
@@ -989,6 +1004,7 @@ pub(super) struct PackagesSchemaState {
     pub(super) page: Result<PageSchema, ValidationError>,
     pub(super) npm: ProviderPackagesData,
     pub(super) pnpm: ProviderPackagesData,
+    pub(super) cargo: ProviderPackagesData,
     pub(super) io_error: Option<String>,
     pub(super) host_disconnected: bool,
     _table_sub: Subscription,
@@ -1077,6 +1093,7 @@ impl PackagesSchemaState {
             page,
             npm: ProviderPackagesData::new(data_rows, warnings),
             pnpm: ProviderPackagesData::empty_live(),
+            cargo: ProviderPackagesData::empty_live(),
             io_error: None,
             host_disconnected: false,
             _table_sub: table_sub,
@@ -1089,6 +1106,7 @@ impl PackagesSchemaState {
         match id {
             PackageProviderId::Npm => &self.npm,
             PackageProviderId::Pnpm => &self.pnpm,
+            PackageProviderId::Cargo => &self.cargo,
         }
     }
 
@@ -1096,6 +1114,7 @@ impl PackagesSchemaState {
         match id {
             PackageProviderId::Npm => &mut self.npm,
             PackageProviderId::Pnpm => &mut self.pnpm,
+            PackageProviderId::Cargo => &mut self.cargo,
         }
     }
 
@@ -1126,7 +1145,7 @@ impl PackagesSchemaState {
 
     pub(super) fn mark_host_disconnected(&mut self) {
         self.host_disconnected = true;
-        for slot in [&mut self.npm, &mut self.pnpm] {
+        for slot in [&mut self.npm, &mut self.pnpm, &mut self.cargo] {
             slot.querying = false;
             slot.checking_outdated = false;
             slot.mutating = false;
@@ -2880,7 +2899,7 @@ impl Workstation {
 }
 
 fn env_badge_label(inst: &NpmInstallation, english: bool) -> &'static str {
-    if inst.provider == nexora_core::PACKAGE_PROVIDER_PNPM {
+    if inst.provider != nexora_core::PACKAGE_PROVIDER_NPM || inst.source == "custom" {
         if inst.active {
             copy::pkg_env_active_badge(english)
         } else {

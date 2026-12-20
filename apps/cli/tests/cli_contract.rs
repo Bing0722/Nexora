@@ -121,11 +121,16 @@ fn cli_live_mode_queries_dual_node_fixtures_and_degrades_without_runtime() {
     assert!(plugins_out.status.success());
     let plugins: Value = serde_json::from_slice(&plugins_out.stdout).unwrap();
     let plugin_list = plugins.as_array().unwrap();
-    assert_eq!(plugin_list.len(), 5);
+    assert_eq!(plugin_list.len(), 6);
     assert!(
         plugin_list
             .iter()
             .any(|p| p["plugin_id"] == "nexora.provider-pnpm")
+    );
+    assert!(
+        plugin_list
+            .iter()
+            .any(|p| p["plugin_id"] == "nexora.provider-cargo")
     );
 
     let live_out = Command::new(cli_bin())

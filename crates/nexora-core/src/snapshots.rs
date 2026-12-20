@@ -19,6 +19,8 @@ pub const DEFAULT_PACKAGES_SOURCE: &str = "npm";
 pub const PACKAGE_PROVIDER_NPM: &str = "npm";
 /// pnpm 提供者稳定标识。
 pub const PACKAGE_PROVIDER_PNPM: &str = "pnpm";
+/// Cargo 提供者稳定标识。
+pub const PACKAGE_PROVIDER_CARGO: &str = "cargo";
 /// 默认软件包作用域标识。
 pub const DEFAULT_PACKAGES_SCOPE: &str = "global";
 

@@ -17,6 +17,7 @@ use nexora_plugin_packages::{
 };
 use nexora_plugin_runtime::{PLUGIN_ID as RUNTIME_PLUGIN_ID, RuntimeManagerPlugin};
 use nexora_protocol::{ErrorCode, PROTOCOL_VERSION, UI_SCHEMA_VERSION};
+use nexora_provider_cargo::{CargoProviderPlugin, PLUGIN_ID as CARGO_PLUGIN_ID};
 use nexora_provider_npm::{NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
 use nexora_provider_pnpm::{PLUGIN_ID as PNPM_PLUGIN_ID, PnpmProviderPlugin};
 use nexora_runtime_builtin::BuiltinRuntime;
@@ -34,6 +35,7 @@ struct DesktopPackagesExecutor {
     handle: Handle,
     npm_plugin: Arc<NpmProviderPlugin>,
     pnpm_plugin: Arc<PnpmProviderPlugin>,
+    cargo_plugin: Arc<CargoProviderPlugin>,
     runtime: Mutex<Option<Runtime>>,
 }
 
@@ -73,6 +75,11 @@ impl DesktopPackagesExecutor {
                     "provider.pnpm.install".to_owned(),
                     "provider.pnpm.uninstall".to_owned(),
                     "provider.pnpm.upgrade".to_owned(),
+                    "provider.cargo.list".to_owned(),
+                    "provider.cargo.outdated".to_owned(),
+                    "provider.cargo.install".to_owned(),
+                    "provider.cargo.uninstall".to_owned(),
+                    "provider.cargo.upgrade".to_owned(),
                 ],
                 views: vec![ViewContribution {
                     id: VIEW_PACKAGES.to_owned(),
@@ -196,6 +203,46 @@ impl DesktopPackagesExecutor {
 
         registry
             .register(PluginManifest {
+                id: CARGO_PLUGIN_ID.to_owned(),
+                name: "Cargo Provider".to_owned(),
+                version: "0.1.0".to_owned(),
+                kind: PluginKind::Provider,
+                protocol: PROTOCOL_VERSION,
+                ui_schema: UI_SCHEMA_VERSION,
+                runtime: RuntimeKind::Builtin,
+                activation_events: vec!["onService:provider.cargo.list".to_owned()],
+                allowed_services: vec!["env.path.resolve".to_owned()],
+                views: Vec::new(),
+                commands: Vec::new(),
+                services: vec![
+                    ServiceContribution {
+                        id: "provider.cargo.list".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.cargo.outdated".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.cargo.install".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.cargo.uninstall".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.cargo.upgrade".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                ],
+            })
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let cargo_plugin = Arc::new(CargoProviderPlugin::system());
+        builtin.register_handler(CARGO_PLUGIN_ID, Arc::clone(&cargo_plugin) as _);
+
+        registry
+            .register(PluginManifest {
                 id: ENV_PLUGIN_ID.to_owned(),
                 name: "Environment Manager".to_owned(),
                 version: "0.1.0".to_owned(),
@@ -246,6 +293,7 @@ impl DesktopPackagesExecutor {
             handle,
             npm_plugin,
             pnpm_plugin,
+            cargo_plugin,
             runtime: Mutex::new(Some(runtime)),
         })
     }
@@ -355,6 +403,7 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
                     "provider": request.provider,
                     "npm_bin": request.npm_bin,
                     "pnpm_bin": request.npm_bin,
+                    "cargo_bin": request.npm_bin,
                     "spec": request.target,
                     "confirmed": true
                 }),
@@ -365,6 +414,7 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
                     "provider": request.provider,
                     "npm_bin": request.npm_bin,
                     "pnpm_bin": request.npm_bin,
+                    "cargo_bin": request.npm_bin,
                     "name": request.target,
                     "confirmed": true
                 }),
@@ -375,6 +425,7 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
                     "provider": request.provider,
                     "npm_bin": request.npm_bin,
                     "pnpm_bin": request.npm_bin,
+                    "cargo_bin": request.npm_bin,
                     "name": request.target,
                     "target_version": request.target_version,
                     "confirmed": true
@@ -406,8 +457,9 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
                     PluginLifecycleState::Disabled => ("disabled", None),
                     PluginLifecycleState::Failed(msg) => ("failed", Some(msg)),
                 };
-                let is_pkg_provider =
-                    snap.plugin_id == NPM_PLUGIN_ID || snap.plugin_id == PNPM_PLUGIN_ID;
+                let is_pkg_provider = snap.plugin_id == NPM_PLUGIN_ID
+                    || snap.plugin_id == PNPM_PLUGIN_ID
+                    || snap.plugin_id == CARGO_PLUGIN_ID;
                 PluginRuntimeInfo {
                     plugin_id: snap.plugin_id,
                     name: snap.name,
@@ -436,6 +488,10 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
         let pnpm_cfg = configs.get(PNPM_PLUGIN_ID).cloned().unwrap_or_default();
         self.pnpm_plugin
             .update_runtime_config(pnpm_cfg.proxy, pnpm_cfg.custom_dirs);
+
+        let cargo_cfg = configs.get(CARGO_PLUGIN_ID).cloned().unwrap_or_default();
+        self.cargo_plugin
+            .update_runtime_config(cargo_cfg.proxy, cargo_cfg.custom_dirs);
 
         let snapshots = self.host.plugin_snapshots();
         for snap in snapshots {

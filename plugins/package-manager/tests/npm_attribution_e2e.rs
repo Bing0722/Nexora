@@ -13,6 +13,9 @@ use nexora_plugin_runtime::{
     PLUGIN_ID as RUNTIME_PLUGIN_ID, RuntimeManagerPlugin, SidecarVersionProbe,
 };
 use nexora_protocol::{ErrorCode, PROTOCOL_VERSION, UI_SCHEMA_VERSION};
+use nexora_provider_cargo::{
+    CargoCommandRunner, CargoProviderPlugin, PLUGIN_ID as CARGO_PLUGIN_ID,
+};
 use nexora_provider_npm::{NpmCommandRunner, NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
 use nexora_provider_pnpm::{PLUGIN_ID as PNPM_PLUGIN_ID, PnpmCommandRunner, PnpmProviderPlugin};
 use nexora_runtime_builtin::BuiltinRuntime;
@@ -244,6 +247,11 @@ fn packages_manifest() -> PluginManifest {
             "provider.pnpm.install".to_owned(),
             "provider.pnpm.uninstall".to_owned(),
             "provider.pnpm.upgrade".to_owned(),
+            "provider.cargo.list".to_owned(),
+            "provider.cargo.outdated".to_owned(),
+            "provider.cargo.install".to_owned(),
+            "provider.cargo.uninstall".to_owned(),
+            "provider.cargo.upgrade".to_owned(),
         ],
         views: vec![ViewContribution {
             id: VIEW_PACKAGES.to_owned(),
@@ -970,7 +978,7 @@ async fn pnpm_provider_lists_checks_outdated_and_runs_confirmed_mutations() {
         .invoke_service(
             SERVICE_PACKAGES_LIST,
             "^1.0",
-            json!({ "provider": "cargo" }),
+            json!({ "provider": "unknown-provider" }),
             Duration::from_secs(5),
         )
         .await
@@ -1127,6 +1135,208 @@ async fn pnpm_provider_lists_checks_outdated_and_runs_confirmed_mutations() {
     assert_eq!(recorded[0], vec!["add", "-g", "--", "@antfu/ni@0.24.0"]);
     assert_eq!(recorded[1], vec!["add", "-g", "--", "tsx@4.20.0"]);
     assert_eq!(recorded[2], vec!["remove", "-g", "--", "tsx"]);
+
+    host.shutdown_all(Duration::from_secs(2)).await;
+}
+
+struct RecordingCargoRunner {
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl CargoCommandRunner for RecordingCargoRunner {
+    fn version(&self, _cargo_bin: &Path) -> Option<String> {
+        Some("1.100.1".to_owned())
+    }
+
+    fn latest_version(
+        &self,
+        _cargo_bin: &Path,
+        crate_name: &str,
+        _timeout: Duration,
+    ) -> Result<Option<String>, String> {
+        if crate_name == "cargo-binstall" {
+            Ok(Some("1.20.0".to_owned()))
+        } else {
+            Ok(Some("20.0.0".to_owned()))
+        }
+    }
+
+    fn run_mutation(
+        &self,
+        _cargo_bin: &Path,
+        _cargo_home: Option<&Path>,
+        args: &[String],
+        _timeout: Duration,
+    ) -> Result<String, String> {
+        self.calls.lock().expect("lock").push(args.to_vec());
+        Ok("ok".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn cargo_provider_lists_crates2_checks_outdated_and_runs_confirmed_mutations() {
+    let tmp = TempDir::new("cargo-e2e");
+    let cargo_home = tmp.path().join("cargo-home");
+    let bin_dir = cargo_home.join("bin");
+    fs::create_dir_all(&bin_dir).expect("创建 cargo bin 目录");
+    #[cfg(windows)]
+    write_file(&bin_dir.join("cargo.exe"), "synthetic");
+    #[cfg(not(windows))]
+    write_file(&bin_dir.join("cargo"), "synthetic");
+
+    let crates2 = json!({
+        "installs": {
+            "cargo-binstall 1.19.1 (registry+https://github.com/rust-lang/crates.io-index)": {
+                "bins": ["cargo-binstall.exe"]
+            },
+            "cargo-update 20.0.0 (registry+https://github.com/rust-lang/crates.io-index)": {
+                "bins": ["cargo-install-update.exe"]
+            }
+        }
+    });
+    write_file(&cargo_home.join(".crates2.json"), &crates2.to_string());
+
+    let mut registry = PluginRegistry::new();
+    let builtin = BuiltinRuntime::new();
+    registry.register(packages_manifest()).expect("注册包插件");
+    builtin.register_handler(PACKAGES_PLUGIN_ID, Arc::new(PackageManagerPlugin));
+    registry.register(env_manifest()).expect("注册环境插件");
+    builtin.register_handler(
+        ENV_PLUGIN_ID,
+        Arc::new(EnvironmentManagerPlugin::with_path_entries(vec![bin_dir])),
+    );
+    registry
+        .register(PluginManifest {
+            id: CARGO_PLUGIN_ID.to_owned(),
+            name: "Cargo Provider".to_owned(),
+            version: "0.1.0".to_owned(),
+            kind: PluginKind::Provider,
+            protocol: PROTOCOL_VERSION,
+            ui_schema: UI_SCHEMA_VERSION,
+            runtime: RuntimeKind::Builtin,
+            activation_events: vec!["onService:provider.cargo.list".to_owned()],
+            allowed_services: vec!["env.path.resolve".to_owned()],
+            views: Vec::new(),
+            commands: Vec::new(),
+            services: vec![
+                ServiceContribution {
+                    id: "provider.cargo.list".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.cargo.outdated".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.cargo.install".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.cargo.uninstall".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.cargo.upgrade".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+            ],
+        })
+        .expect("注册 cargo 插件");
+    let runner = Arc::new(RecordingCargoRunner {
+        calls: Mutex::new(Vec::new()),
+    });
+    builtin.register_handler(
+        CARGO_PLUGIN_ID,
+        Arc::new(CargoProviderPlugin::with_runner(runner.clone())),
+    );
+    let host = PluginHost::new(registry, Some(Arc::new(builtin)), None);
+
+    let listed = host
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({ "provider": "cargo" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("cargo list 应成功");
+    let rows = listed["rows"].as_array().expect("rows 数组");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "cargo-binstall");
+    assert_eq!(rows[0]["version"], "1.19.1");
+    assert_eq!(rows[1]["name"], "cargo-update");
+
+    let outdated = host
+        .invoke_service(
+            SERVICE_PACKAGES_OUTDATED,
+            "^1.0",
+            json!({ "provider": "cargo" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("cargo outdated 应成功");
+    let updates = outdated["updates"].as_array().expect("updates 数组");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["name"], "cargo-binstall");
+    assert_eq!(updates[0]["latest"], "1.20.0");
+
+    let cargo_bin = listed["installations"][0]["npm_bin"]
+        .as_str()
+        .expect("cargo_bin");
+    let denied = host
+        .invoke_service(
+            SERVICE_PACKAGES_INSTALL,
+            "^1.0",
+            json!({ "provider": "cargo", "cargo_bin": cargo_bin, "spec": "ripgrep", "confirmed": false }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("未确认 cargo 写操作必须拒绝");
+    assert!(
+        matches!(denied, HostError::Rpc(ref rpc) if rpc.error_code() == ErrorCode::PermissionDenied)
+    );
+
+    host.invoke_service(
+        SERVICE_PACKAGES_INSTALL,
+        "^1.0",
+        json!({ "provider": "cargo", "cargo_bin": cargo_bin, "spec": "ripgrep@14.1.0", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("cargo install 应成功");
+    host.invoke_service(
+        SERVICE_PACKAGES_UPGRADE,
+        "^1.0",
+        json!({ "provider": "cargo", "cargo_bin": cargo_bin, "name": "cargo-binstall", "target_version": "1.20.0", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("cargo upgrade 应成功");
+    host.invoke_service(
+        SERVICE_PACKAGES_UNINSTALL,
+        "^1.0",
+        json!({ "provider": "cargo", "cargo_bin": cargo_bin, "name": "cargo-update", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("cargo uninstall 应成功");
+
+    let recorded = runner.calls.lock().expect("lock").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            vec!["install", "--version", "14.1.0", "--", "ripgrep"],
+            vec![
+                "install",
+                "--force",
+                "--version",
+                "1.20.0",
+                "--",
+                "cargo-binstall"
+            ],
+            vec!["uninstall", "--", "cargo-update"],
+        ]
+    );
 
     host.shutdown_all(Duration::from_secs(2)).await;
 }
