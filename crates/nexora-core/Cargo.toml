@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 async-channel.workspace = true
+nexora-protocol.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 serde.workspace = true

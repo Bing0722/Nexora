@@ -1,9 +1,14 @@
-//! 内置工作站命令与安全自更新协调。UI 只提交意图，本地 IO 与网络更新分别由独立后台线程持有。
+//! 内置工作站命令、插件注册表与安全自更新协调。UI 只提交意图，本地 IO 与网络更新分别由独立后台线程持有。
+mod registry;
 mod releases;
 mod updater;
 
 pub use async_channel::Receiver;
 use async_channel::{Sender, TrySendError};
+pub use registry::{
+    CommandContribution, PluginKind, PluginManifest, PluginRegistry, RegistryError, RuntimeKind,
+    ServiceContribution, ServiceRoute, ViewContribution,
+};
 pub use releases::{REPOSITORY, Release, ReleaseInfo, UpdateWorker, Updates, start_updates};
 use std::{io, thread, time::SystemTime};
 pub use updater::{PendingInstall, UpdateFailure, cleanup_stale_updates};
