@@ -1,6 +1,9 @@
-[package]
-name = "nexora"
+[workspace]
+resolver = "3"
+members = ["apps/desktop"]
+default-members = ["apps/desktop"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-
-[dependencies]
+publish = false
