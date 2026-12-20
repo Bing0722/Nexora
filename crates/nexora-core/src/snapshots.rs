@@ -15,8 +15,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// 默认软件包来源标识。
 pub const DEFAULT_PACKAGES_SOURCE: &str = "npm";
+/// npm 提供者稳定标识。
+pub const PACKAGE_PROVIDER_NPM: &str = "npm";
+/// pnpm 提供者稳定标识。
+pub const PACKAGE_PROVIDER_PNPM: &str = "pnpm";
 /// 默认软件包作用域标识。
 pub const DEFAULT_PACKAGES_SCOPE: &str = "global";
+
+fn default_provider_npm() -> String {
+    PACKAGE_PROVIDER_NPM.to_owned()
+}
 
 const HOST_QUEUE_CAPACITY: usize = 8;
 const HOST_EVENTS_CAPACITY: usize = 32;
@@ -27,8 +35,11 @@ const DEFAULT_MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
 /// 已检测到的单个 npm / Node.js 安装路径元数据。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NpmInstallation {
-    /// 稳定安装标识（如 `"node:20.19.0:nodejs"` 或 `"unknown:npm"`）。
+    /// 稳定安装标识（如 `"node:20.19.0:nodejs"` 或 `"pnpm:10.28.0"`）。
     pub id: String,
+    /// 所属提供者标识（`"npm"` / `"pnpm"`；兼容旧版 v2 快照默认 `"npm"`）。
+    #[serde(default = "default_provider_npm")]
+    pub provider: String,
     /// 面向界面的简短展示名称。
     pub label: String,
     /// 关联 Node.js 版本（未知时为 `None`）。
@@ -123,11 +134,13 @@ pub enum PackageMutationKind {
 /// 已获界面显式确认的 npm 全局包写操作请求。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageMutationRequest {
+    /// 所属提供者标识（`"npm"` / `"pnpm"`）。
+    pub provider: String,
     /// 操作类型。
     pub kind: PackageMutationKind,
-    /// 目标 npm 安装环境标识。
+    /// 目标安装环境标识。
     pub installation_id: String,
-    /// 目标 `npm` 可执行文件路径。
+    /// 目标包管理器可执行文件路径。
     pub npm_bin: String,
     /// 包名或安装包规范（如 `typescript` 或 `@biomejs/biome@1.9.4`）。
     pub target: String,
@@ -138,9 +151,11 @@ pub struct PackageMutationRequest {
 /// 批量写操作中的单个目标包条目。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageBatchMutationItem {
-    /// 目标 npm 安装环境标识。
+    /// 所属提供者标识（`"npm"` / `"pnpm"`）。
+    pub provider: String,
+    /// 目标安装环境标识。
     pub installation_id: String,
-    /// 目标 `npm` 可执行文件路径。
+    /// 目标包管理器可执行文件路径。
     pub npm_bin: String,
     /// 包名。
     pub name: String,
@@ -273,6 +288,8 @@ impl std::error::Error for PackageQueryError {}
 /// 单次软件包采集回执（携代次号供 UI 丢弃乱序过期结果）。
 #[derive(Clone, Debug)]
 pub struct PackageQueryResult {
+    /// 所属提供者标识（`"npm"` / `"pnpm"`）。
+    pub provider: String,
     /// 对应的请求代次号。
     pub generation: u64,
     /// 完成时刻（UTC 毫秒时间戳）。
@@ -288,6 +305,8 @@ pub enum PackageHostEvent {
     Refreshed(PackageQueryResult),
     /// 可升级版本检查完成。
     OutdatedChecked {
+        /// 所属提供者标识。
+        provider: String,
         /// 请求代次号。
         generation: u64,
         /// 检查结果（包含最新条目与可选告警）。
@@ -295,19 +314,23 @@ pub enum PackageHostEvent {
     },
     /// 安装 / 升级 / 卸载写操作完成。
     MutationFinished {
+        /// 所属提供者标识。
+        provider: String,
         /// 请求代次号。
         generation: u64,
         /// 操作类型。
         kind: PackageMutationKind,
         /// 目标包名或规范。
         target: String,
-        /// 目标 npm 安装环境标识。
+        /// 目标安装环境标识。
         installation_id: String,
         /// 结果摘要或错误。
         result: Result<String, PackageQueryError>,
     },
     /// 批量升级或批量卸载完成。
     BatchMutationFinished {
+        /// 所属提供者标识。
+        provider: String,
         /// 请求代次号。
         generation: u64,
         /// 批量操作类型。
@@ -328,20 +351,22 @@ pub trait PackageQueryExecutor: Send + Sync + 'static {
     /// 执行一次只读软件包查询并返回快照。
     fn query_packages(
         &self,
+        provider: &str,
         generation: u64,
         timeout: Duration,
     ) -> Result<PackageSnapshot, PackageQueryError>;
 
-    /// 检查指定（或全部）npm 安装环境的可升级包版本。
+    /// 检查指定（或全部）安装环境的可升级包版本。
     fn check_outdated(
         &self,
+        _provider: &str,
         _installation_id: Option<&str>,
         _timeout: Duration,
     ) -> Result<(Vec<PackageOutdatedEntry>, Vec<String>), PackageQueryError> {
         Err(PackageQueryError::ServiceUnavailable)
     }
 
-    /// 执行已获确认的 npm 全局包写操作。
+    /// 执行已获确认的全局包写操作。
     fn run_mutation(
         &self,
         _request: &PackageMutationRequest,
@@ -355,8 +380,12 @@ pub trait PackageQueryExecutor: Send + Sync + 'static {
 }
 
 enum HostRequest {
-    Refresh(u64),
+    Refresh {
+        provider: String,
+        generation: u64,
+    },
     CheckOutdated {
+        provider: String,
         generation: u64,
         installation_id: Option<String>,
     },
@@ -365,6 +394,7 @@ enum HostRequest {
         request: PackageMutationRequest,
     },
     BatchMutate {
+        provider: String,
         generation: u64,
         kind: PackageMutationKind,
         items: Vec<PackageBatchMutationItem>,
@@ -380,17 +410,26 @@ pub struct PackagesHost {
 
 impl PackagesHost {
     /// 非阻塞提交一次按代次标记的软件包刷新请求。
-    pub fn request_refresh(&self, generation: u64) -> Result<(), PackageQueryError> {
-        self.send(HostRequest::Refresh(generation))
+    pub fn request_refresh(
+        &self,
+        provider: &str,
+        generation: u64,
+    ) -> Result<(), PackageQueryError> {
+        self.send(HostRequest::Refresh {
+            provider: provider.to_owned(),
+            generation,
+        })
     }
 
     /// 非阻塞提交一次可升级版本检查请求。
     pub fn request_check_outdated(
         &self,
+        provider: &str,
         generation: u64,
         installation_id: Option<String>,
     ) -> Result<(), PackageQueryError> {
         self.send(HostRequest::CheckOutdated {
+            provider: provider.to_owned(),
             generation,
             installation_id,
         })
@@ -399,6 +438,7 @@ impl PackagesHost {
     /// 非阻塞提交一次已获用户确认的安装请求。
     pub fn request_install(
         &self,
+        provider: &str,
         generation: u64,
         installation_id: String,
         npm_bin: String,
@@ -407,6 +447,7 @@ impl PackagesHost {
         self.send(HostRequest::Mutate {
             generation,
             request: PackageMutationRequest {
+                provider: provider.to_owned(),
                 kind: PackageMutationKind::Install,
                 installation_id,
                 npm_bin,
@@ -419,6 +460,7 @@ impl PackagesHost {
     /// 非阻塞提交一次已获用户确认的卸载请求。
     pub fn request_uninstall(
         &self,
+        provider: &str,
         generation: u64,
         installation_id: String,
         npm_bin: String,
@@ -427,6 +469,7 @@ impl PackagesHost {
         self.send(HostRequest::Mutate {
             generation,
             request: PackageMutationRequest {
+                provider: provider.to_owned(),
                 kind: PackageMutationKind::Uninstall,
                 installation_id,
                 npm_bin,
@@ -439,6 +482,7 @@ impl PackagesHost {
     /// 非阻塞提交一次已获用户确认的升级请求。
     pub fn request_upgrade(
         &self,
+        provider: &str,
         generation: u64,
         installation_id: String,
         npm_bin: String,
@@ -448,6 +492,7 @@ impl PackagesHost {
         self.send(HostRequest::Mutate {
             generation,
             request: PackageMutationRequest {
+                provider: provider.to_owned(),
                 kind: PackageMutationKind::Upgrade,
                 installation_id,
                 npm_bin,
@@ -460,6 +505,7 @@ impl PackagesHost {
     /// 非阻塞提交一次已获用户确认的批量升级或批量卸载请求。
     pub fn request_batch_mutation(
         &self,
+        provider: &str,
         generation: u64,
         kind: PackageMutationKind,
         items: Vec<PackageBatchMutationItem>,
@@ -468,6 +514,7 @@ impl PackagesHost {
             return Err(PackageQueryError::Failed("未选择任何软件包".to_owned()));
         }
         self.send(HostRequest::BatchMutate {
+            provider: provider.to_owned(),
             generation,
             kind,
             items,
@@ -525,25 +572,41 @@ pub fn start_packages_host(
                     break;
                 }
                 let event = match req {
-                    HostRequest::Refresh(generation) => {
-                        let payload = worker_exec.query_packages(generation, DEFAULT_QUERY_TIMEOUT);
+                    HostRequest::Refresh {
+                        provider,
+                        generation,
+                    } => {
+                        let payload = worker_exec.query_packages(
+                            &provider,
+                            generation,
+                            DEFAULT_QUERY_TIMEOUT,
+                        );
                         let collected_at_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_millis() as u64;
                         PackageHostEvent::Refreshed(PackageQueryResult {
+                            provider,
                             generation,
                             collected_at_ms,
                             payload,
                         })
                     }
                     HostRequest::CheckOutdated {
+                        provider,
                         generation,
                         installation_id,
                     } => {
-                        let result = worker_exec
-                            .check_outdated(installation_id.as_deref(), DEFAULT_OUTDATED_TIMEOUT);
-                        PackageHostEvent::OutdatedChecked { generation, result }
+                        let result = worker_exec.check_outdated(
+                            &provider,
+                            installation_id.as_deref(),
+                            DEFAULT_OUTDATED_TIMEOUT,
+                        );
+                        PackageHostEvent::OutdatedChecked {
+                            provider,
+                            generation,
+                            result,
+                        }
                     }
                     HostRequest::Mutate {
                         generation,
@@ -551,6 +614,7 @@ pub fn start_packages_host(
                     } => {
                         let result = worker_exec.run_mutation(&request, DEFAULT_MUTATION_TIMEOUT);
                         PackageHostEvent::MutationFinished {
+                            provider: request.provider,
                             generation,
                             kind: request.kind,
                             target: request.target,
@@ -559,6 +623,7 @@ pub fn start_packages_host(
                         }
                     }
                     HostRequest::BatchMutate {
+                        provider,
                         generation,
                         kind,
                         items,
@@ -575,6 +640,7 @@ pub fn start_packages_host(
                                 break;
                             }
                             let req = PackageMutationRequest {
+                                provider: item.provider.clone(),
                                 kind,
                                 installation_id: item.installation_id.clone(),
                                 npm_bin: item.npm_bin.clone(),
@@ -593,6 +659,7 @@ pub fn start_packages_host(
                             }
                         }
                         PackageHostEvent::BatchMutationFinished {
+                            provider,
                             generation,
                             kind,
                             total,
@@ -641,6 +708,7 @@ mod tests {
     impl PackageQueryExecutor for BlockingExecutor {
         fn query_packages(
             &self,
+            provider: &str,
             generation: u64,
             _timeout: Duration,
         ) -> Result<PackageSnapshot, PackageQueryError> {
@@ -657,7 +725,7 @@ mod tests {
                 return Err(PackageQueryError::ShuttingDown);
             }
             Ok(PackageSnapshot {
-                source: DEFAULT_PACKAGES_SOURCE.to_owned(),
+                source: provider.to_owned(),
                 scope: DEFAULT_PACKAGES_SCOPE.to_owned(),
                 generation,
                 collected_at_ms: 42,
@@ -688,16 +756,17 @@ mod tests {
         })
         .unwrap();
 
-        host.request_refresh(1).unwrap();
+        host.request_refresh(PACKAGE_PROVIDER_NPM, 1).unwrap();
         let PackageHostEvent::Refreshed(result) = events.recv_blocking().unwrap() else {
             panic!("预期 Refreshed 事件");
         };
+        assert_eq!(result.provider, PACKAGE_PROVIDER_NPM);
         assert_eq!(result.generation, 1);
         assert_eq!(result.payload, Err(PackageQueryError::Disconnected));
         assert!(entered_rx.try_recv().is_err());
         worker.shutdown(Duration::from_millis(200)).unwrap();
         assert_eq!(
-            host.request_refresh(2),
+            host.request_refresh(PACKAGE_PROVIDER_NPM, 2),
             Err(PackageQueryError::ShuttingDown)
         );
     }
@@ -715,13 +784,17 @@ mod tests {
         })
         .unwrap();
 
-        host.request_refresh(1).unwrap();
+        host.request_refresh(PACKAGE_PROVIDER_NPM, 1).unwrap();
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         for generation in 2..=HOST_QUEUE_CAPACITY as u64 + 1 {
-            host.request_refresh(generation).unwrap();
+            host.request_refresh(PACKAGE_PROVIDER_NPM, generation)
+                .unwrap();
         }
-        assert_eq!(host.request_refresh(99), Err(PackageQueryError::Busy));
+        assert_eq!(
+            host.request_refresh(PACKAGE_PROVIDER_NPM, 99),
+            Err(PackageQueryError::Busy)
+        );
 
         let start = Instant::now();
         worker.shutdown(Duration::from_millis(300)).unwrap();
@@ -737,6 +810,7 @@ mod tests {
     impl PackageQueryExecutor for PartialBatchExecutor {
         fn query_packages(
             &self,
+            _provider: &str,
             _generation: u64,
             _timeout: Duration,
         ) -> Result<PackageSnapshot, PackageQueryError> {
@@ -763,21 +837,29 @@ mod tests {
         let (host, events, worker) = start_packages_host(PartialBatchExecutor).unwrap();
         let items = vec![
             PackageBatchMutationItem {
-                installation_id: "node:20".to_owned(),
-                npm_bin: "npm.cmd".to_owned(),
+                provider: PACKAGE_PROVIDER_PNPM.to_owned(),
+                installation_id: "pnpm:10.28.0".to_owned(),
+                npm_bin: "pnpm.cmd".to_owned(),
                 name: "typescript".to_owned(),
                 target_version: Some("5.9.0".to_owned()),
             },
             PackageBatchMutationItem {
-                installation_id: "node:20".to_owned(),
-                npm_bin: "npm.cmd".to_owned(),
+                provider: PACKAGE_PROVIDER_PNPM.to_owned(),
+                installation_id: "pnpm:10.28.0".to_owned(),
+                npm_bin: "pnpm.cmd".to_owned(),
                 name: "bad-pkg".to_owned(),
                 target_version: None,
             },
         ];
-        host.request_batch_mutation(7, PackageMutationKind::Upgrade, items)
-            .unwrap();
+        host.request_batch_mutation(
+            PACKAGE_PROVIDER_PNPM,
+            7,
+            PackageMutationKind::Upgrade,
+            items,
+        )
+        .unwrap();
         let PackageHostEvent::BatchMutationFinished {
+            provider,
             generation,
             kind,
             total,
@@ -788,13 +870,14 @@ mod tests {
         else {
             panic!("预期 BatchMutationFinished");
         };
+        assert_eq!(provider, PACKAGE_PROVIDER_PNPM);
         assert_eq!(generation, 7);
         assert_eq!(kind, PackageMutationKind::Upgrade);
         assert_eq!(total, 2);
         assert_eq!(succeeded, 1);
         assert_eq!(
             succeeded_keys,
-            vec![("node:20".to_owned(), "typescript".to_owned())]
+            vec![("pnpm:10.28.0".to_owned(), "typescript".to_owned())]
         );
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].0, "bad-pkg");

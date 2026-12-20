@@ -598,6 +598,7 @@ mod tests {
             warnings: vec!["orphan_npm_prefix".to_owned()],
             installations: vec![NpmInstallation {
                 id: "node:20.19.0:node-v20".to_owned(),
+                provider: "npm".to_owned(),
                 label: "Node 20.19.0".to_owned(),
                 node_version: Some("20.19.0".to_owned()),
                 node_bin: Some("C:/node-v20/node.exe".to_owned()),

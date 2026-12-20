@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["apps/desktop", "apps/cli", "crates/nexora-ui", "crates/nexora-core", "crates/nexora-storage", "crates/nexora-protocol", "crates/nexora-sdk", "crates/nexora-runtime", "runtimes/process", "runtimes/builtin", "crates/nexora-host", "examples/package-sample-plugin", "crates/nexora-ui-schema", "plugins/environment-manager", "plugins/runtime-manager", "providers/npm", "plugins/package-manager"]
+members = ["apps/desktop", "apps/cli", "crates/nexora-ui", "crates/nexora-core", "crates/nexora-storage", "crates/nexora-protocol", "crates/nexora-sdk", "crates/nexora-runtime", "runtimes/process", "runtimes/builtin", "crates/nexora-host", "examples/package-sample-plugin", "crates/nexora-ui-schema", "plugins/environment-manager", "plugins/runtime-manager", "providers/npm", "providers/pnpm", "plugins/package-manager"]
 default-members = ["apps/desktop"]
 
 [workspace.package]
-version = "0.1.37"
+version = "0.1.38"
 edition = "2024"
 publish = false
 
@@ -25,6 +25,7 @@ nexora-ui-schema = { path = "crates/nexora-ui-schema" }
 nexora-plugin-environment = { path = "plugins/environment-manager" }
 nexora-plugin-runtime = { path = "plugins/runtime-manager" }
 nexora-provider-npm = { path = "providers/npm" }
+nexora-provider-pnpm = { path = "providers/pnpm" }
 nexora-plugin-packages = { path = "plugins/package-manager" }
 reqwest = { version = "=0.13.5", default-features = false, features = ["native-tls", "system-proxy"] }
 tokio = { version = "1.54", features = ["rt", "sync", "time", "macros"] }

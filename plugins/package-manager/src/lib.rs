@@ -1,6 +1,6 @@
 //! Nexora 软件包管理业务插件（`nexora.package-manager`）。
 //!
-//! 仅通过宿主路由调用 `provider.npm.*`，不直接链接任何 Provider 实现。
+//! 仅通过宿主路由调用 `provider.npm.*` / `provider.pnpm.*`，不直接链接任何 Provider 实现。
 
 use nexora_sdk::nexora_protocol::{
     PROTOCOL_VERSION, RpcError, ServiceDescriptor, ServiceInvokeParams, UI_SCHEMA_VERSION,
@@ -41,27 +41,42 @@ impl PluginHandler for PackageManagerPlugin {
                 ServiceDescriptor {
                     id: SERVICE_PACKAGES_LIST.to_owned(),
                     version: "1.0.0".to_owned(),
-                    permissions: vec!["provider.npm.list".to_owned()],
+                    permissions: vec![
+                        "provider.npm.list".to_owned(),
+                        "provider.pnpm.list".to_owned(),
+                    ],
                 },
                 ServiceDescriptor {
                     id: SERVICE_PACKAGES_OUTDATED.to_owned(),
                     version: "1.0.0".to_owned(),
-                    permissions: vec!["provider.npm.outdated".to_owned()],
+                    permissions: vec![
+                        "provider.npm.outdated".to_owned(),
+                        "provider.pnpm.outdated".to_owned(),
+                    ],
                 },
                 ServiceDescriptor {
                     id: SERVICE_PACKAGES_INSTALL.to_owned(),
                     version: "1.0.0".to_owned(),
-                    permissions: vec!["provider.npm.install".to_owned()],
+                    permissions: vec![
+                        "provider.npm.install".to_owned(),
+                        "provider.pnpm.install".to_owned(),
+                    ],
                 },
                 ServiceDescriptor {
                     id: SERVICE_PACKAGES_UNINSTALL.to_owned(),
                     version: "1.0.0".to_owned(),
-                    permissions: vec!["provider.npm.uninstall".to_owned()],
+                    permissions: vec![
+                        "provider.npm.uninstall".to_owned(),
+                        "provider.pnpm.uninstall".to_owned(),
+                    ],
                 },
                 ServiceDescriptor {
                     id: SERVICE_PACKAGES_UPGRADE.to_owned(),
                     version: "1.0.0".to_owned(),
-                    permissions: vec!["provider.npm.upgrade".to_owned()],
+                    permissions: vec![
+                        "provider.npm.upgrade".to_owned(),
+                        "provider.pnpm.upgrade".to_owned(),
+                    ],
                 },
             ],
         }
@@ -86,14 +101,30 @@ impl PluginHandler for PackageManagerPlugin {
         ctx: &PluginContext,
         params: ServiceInvokeParams,
     ) -> Result<Value, RpcError> {
-        let target = match params.service.as_str() {
-            SERVICE_PACKAGES_LIST => "provider.npm.list",
-            SERVICE_PACKAGES_OUTDATED => "provider.npm.outdated",
-            SERVICE_PACKAGES_INSTALL => "provider.npm.install",
-            SERVICE_PACKAGES_UNINSTALL => "provider.npm.uninstall",
-            SERVICE_PACKAGES_UPGRADE => "provider.npm.upgrade",
+        let provider = params
+            .input
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("npm");
+        let prefix = match provider {
+            "npm" => "provider.npm",
+            "pnpm" => "provider.pnpm",
+            _ => {
+                return Err(RpcError::invalid_params(
+                    format!("不支持的软件包提供者：{provider}"),
+                    Some("provider".to_owned()),
+                ));
+            }
+        };
+        let op = match params.service.as_str() {
+            SERVICE_PACKAGES_LIST => "list",
+            SERVICE_PACKAGES_OUTDATED => "outdated",
+            SERVICE_PACKAGES_INSTALL => "install",
+            SERVICE_PACKAGES_UNINSTALL => "uninstall",
+            SERVICE_PACKAGES_UPGRADE => "upgrade",
             _ => return Err(RpcError::service_unavailable(params.service)),
         };
-        ctx.invoke_service(target, "^1.0", params.input)
+        ctx.invoke_service(format!("{prefix}.{op}"), "^1.0", params.input)
     }
 }

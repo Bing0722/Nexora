@@ -224,7 +224,7 @@ impl Storage for Portable {
             Job::Save(_) => "settings.save",
             Job::Check => "portable.check",
             Job::LoadViewSchema(_) => "view.schema.load",
-            Job::LoadPackageSnapshot => "snapshot.load",
+            Job::LoadPackageSnapshot(_) => "snapshot.load",
             Job::SavePackageSnapshot(_) => "snapshot.save",
         };
         let status = if success { "ok" } else { "failed" };
@@ -260,6 +260,13 @@ impl Storage for Portable {
     fn load_package_snapshot(&mut self) -> Result<Option<PackageSnapshot>, SnapshotStorageError> {
         self.state_db
             .load_active_snapshot(DEFAULT_PACKAGES_SOURCE, DEFAULT_PACKAGES_SCOPE)
+    }
+    fn load_package_snapshot_for(
+        &mut self,
+        source: &str,
+    ) -> Result<Option<PackageSnapshot>, SnapshotStorageError> {
+        self.state_db
+            .load_active_snapshot(source, DEFAULT_PACKAGES_SCOPE)
     }
     fn save_package_snapshot(
         &mut self,

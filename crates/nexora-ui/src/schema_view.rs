@@ -40,11 +40,70 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// 软件包提供者标识（每个来源拥有独立的视图区域与命令语义）。
+/// 软件包提供者标识（每个来源拥有独立的视图状态、路径栏与命令语义）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum PackageProviderId {
     #[default]
     Npm,
+    Pnpm,
+}
+
+impl PackageProviderId {
+    pub(super) const fn id(self) -> &'static str {
+        match self {
+            Self::Npm => nexora_core::PACKAGE_PROVIDER_NPM,
+            Self::Pnpm => nexora_core::PACKAGE_PROVIDER_PNPM,
+        }
+    }
+
+    pub(super) const fn display_name(self) -> &'static str {
+        match self {
+            Self::Npm => "npm",
+            Self::Pnpm => "pnpm",
+        }
+    }
+
+    pub(super) fn from_source(source: &str) -> Self {
+        match source {
+            nexora_core::PACKAGE_PROVIDER_PNPM => Self::Pnpm,
+            _ => Self::Npm,
+        }
+    }
+
+    pub(super) const fn index(self) -> usize {
+        match self {
+            Self::Npm => 0,
+            Self::Pnpm => 1,
+        }
+    }
+
+    pub(super) const fn from_index(ix: usize) -> Self {
+        match ix {
+            1 => Self::Pnpm,
+            _ => Self::Npm,
+        }
+    }
+
+    pub(super) fn install_cmd_preview(self, spec: &str) -> String {
+        match self {
+            Self::Npm => format!("npm install -g {spec}"),
+            Self::Pnpm => format!("pnpm add -g {spec}"),
+        }
+    }
+
+    pub(super) fn upgrade_cmd_preview(self, name: &str, target: &str) -> String {
+        match self {
+            Self::Npm => format!("npm install -g {name}@{target}"),
+            Self::Pnpm => format!("pnpm add -g {name}@{target}"),
+        }
+    }
+
+    pub(super) fn uninstall_cmd_preview(self, name: &str) -> String {
+        match self {
+            Self::Npm => format!("npm uninstall -g {name}"),
+            Self::Pnpm => format!("pnpm remove -g {name}"),
+        }
+    }
 }
 
 /// 视图 Schema 的当前来源。
@@ -757,26 +816,18 @@ impl TableDelegate for DynamicTableDelegate {
     }
 }
 
-/// 软件包声明式视图状态、多路径环境清单、勾选集合与虚拟化 `DataTable` 句柄。
-pub(super) struct PackagesSchemaState {
-    pub(super) table_state: Entity<TableState<DynamicTableDelegate>>,
-    pub(super) search_input: Entity<InputState>,
-    pub(super) active_provider: PackageProviderId,
-    pub(super) source: SchemaSource,
+/// 单个软件包提供者的独立数据与界面交互状态。
+pub(super) struct ProviderPackagesData {
     pub(super) origin: DataOrigin,
-    pub(super) generation: u64,
     pub(super) data_generation: u64,
     pub(super) outdated_generation: u64,
     pub(super) mutation_generation: u64,
-    pub(super) loading: bool,
     pub(super) querying: bool,
     pub(super) checking_outdated: bool,
     pub(super) outdated_checked_once: bool,
     pub(super) mutating: bool,
-    pub(super) manual_refresh: bool,
     pub(super) manual_query: bool,
     pub(super) has_live_scanned: bool,
-    pub(super) page: Result<PageSchema, ValidationError>,
     pub(super) data_rows: Vec<TableRow>,
     pub(super) installations: Vec<NpmInstallation>,
     pub(super) outdated_map: HashMap<(String, String), String>,
@@ -787,11 +838,138 @@ pub(super) struct PackagesSchemaState {
     pub(super) outdated_only: bool,
     pub(super) warnings: Vec<String>,
     pub(super) last_updated: Option<String>,
-    pub(super) io_error: Option<String>,
     pub(super) query_error: Option<String>,
     pub(super) storage_error: Option<String>,
-    pub(super) host_disconnected: bool,
     pub(super) selected_row_id: Option<String>,
+}
+
+impl ProviderPackagesData {
+    fn new(data_rows: Vec<TableRow>, warnings: Vec<String>) -> Self {
+        Self {
+            origin: DataOrigin::SampleFallback,
+            data_generation: 0,
+            outdated_generation: 0,
+            mutation_generation: 0,
+            querying: false,
+            checking_outdated: false,
+            outdated_checked_once: false,
+            mutating: false,
+            manual_query: false,
+            has_live_scanned: false,
+            data_rows,
+            installations: Vec::new(),
+            outdated_map: HashMap::new(),
+            checked_row_ids: HashSet::new(),
+            selected_installation_id: None,
+            install_target_id: None,
+            search_query: String::new(),
+            outdated_only: false,
+            warnings,
+            last_updated: None,
+            query_error: None,
+            storage_error: None,
+            selected_row_id: None,
+        }
+    }
+
+    fn empty_live() -> Self {
+        Self::new(Vec::new(), Vec::new())
+    }
+
+    pub(super) fn next_data_generation(&mut self) -> u64 {
+        self.data_generation = self.data_generation.wrapping_add(1);
+        self.data_generation
+    }
+
+    pub(super) fn next_outdated_generation(&mut self) -> u64 {
+        self.outdated_generation = self.outdated_generation.wrapping_add(1);
+        self.outdated_generation
+    }
+
+    pub(super) fn next_mutation_generation(&mut self) -> u64 {
+        self.mutation_generation = self.mutation_generation.wrapping_add(1);
+        self.mutation_generation
+    }
+
+    pub(super) fn total_packages(&self) -> usize {
+        self.installations.iter().map(|i| i.package_count).sum()
+    }
+
+    pub(super) fn outdated_count_for_current_env(&self) -> usize {
+        count_outdated_for_env(&self.outdated_map, self.selected_installation_id.as_deref())
+    }
+
+    pub(super) fn has_active_filters(&self) -> bool {
+        !self.search_query.is_empty()
+            || self.outdated_only
+            || self.selected_installation_id.is_some()
+    }
+
+    fn build_visible_rows(&self, english: bool) -> Vec<TableRow> {
+        filter_visible_rows(
+            &self.data_rows,
+            self.selected_installation_id.as_deref(),
+            &self.search_query,
+            self.outdated_only,
+            self.outdated_checked_once,
+            &self.outdated_map,
+            english,
+        )
+    }
+
+    /// 过滤并返回当前可见的已勾选行（筛选隐藏的行绝不参与批量操作）。
+    pub(super) fn visible_checked_items(&self, english: bool) -> Vec<BatchPreviewItem> {
+        self.build_visible_rows(english)
+            .into_iter()
+            .filter(|r| self.checked_row_ids.contains(&r.id))
+            .filter_map(|row| {
+                let npm_bin = row
+                    .cells
+                    .get("npm_bin")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)?;
+                let installation_id = row
+                    .cells
+                    .get("installation_id")
+                    .or_else(|| row.cells.get("runtime_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let (name, _) =
+                    format_cell_value(row.cells.get("name"), copy::unknown_value(english));
+                let (current_version, _) =
+                    format_cell_value(row.cells.get("version"), copy::unknown_value(english));
+                let target_version = self
+                    .outdated_map
+                    .get(&(installation_id.clone(), name.clone()))
+                    .cloned();
+                Some(BatchPreviewItem {
+                    installation_id,
+                    npm_bin,
+                    name,
+                    current_version,
+                    target_version,
+                })
+            })
+            .collect()
+    }
+}
+
+/// 软件包声明式视图状态、多提供者数据槽位（`npm` / `pnpm`）与虚拟化 `DataTable` 句柄。
+pub(super) struct PackagesSchemaState {
+    pub(super) table_state: Entity<TableState<DynamicTableDelegate>>,
+    pub(super) search_input: Entity<InputState>,
+    pub(super) active_provider: PackageProviderId,
+    pub(super) source: SchemaSource,
+    pub(super) generation: u64,
+    pub(super) loading: bool,
+    pub(super) manual_refresh: bool,
+    pub(super) page: Result<PageSchema, ValidationError>,
+    pub(super) npm: ProviderPackagesData,
+    pub(super) pnpm: ProviderPackagesData,
+    pub(super) io_error: Option<String>,
+    pub(super) host_disconnected: bool,
     _table_sub: Subscription,
     _search_sub: Subscription,
     pub(super) _dialog_input_sub: Option<Subscription>,
@@ -842,7 +1020,7 @@ impl PackagesSchemaState {
             |this, table, event: &TableEvent, w, cx| match event {
                 TableEvent::SelectRow(ix) => {
                     let next_id = table.read(cx).delegate().row_id(*ix).map(str::to_owned);
-                    this.packages.selected_row_id = next_id;
+                    this.packages.active_mut().selected_row_id = next_id;
                     cx.notify();
                 }
                 TableEvent::DoubleClickedRow(ix) => {
@@ -859,8 +1037,8 @@ impl PackagesSchemaState {
         let search_sub = cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let next = input.read(cx).value().trim().to_ascii_lowercase();
-                if this.packages.search_query != next {
-                    this.packages.search_query = next;
+                if this.packages.active().search_query != next {
+                    this.packages.active_mut().search_query = next;
                     this.packages.rebuild_visible_table(this.prefs.english, cx);
                     cx.notify();
                 }
@@ -872,59 +1050,45 @@ impl PackagesSchemaState {
             search_input,
             active_provider: PackageProviderId::Npm,
             source: SchemaSource::BuiltinSample,
-            origin: DataOrigin::SampleFallback,
             generation: 0,
-            data_generation: 0,
-            outdated_generation: 0,
-            mutation_generation: 0,
             loading: false,
-            querying: false,
-            checking_outdated: false,
-            outdated_checked_once: false,
-            mutating: false,
             manual_refresh: false,
-            manual_query: false,
-            has_live_scanned: false,
             page,
-            data_rows,
-            installations: Vec::new(),
-            outdated_map: HashMap::new(),
-            checked_row_ids: HashSet::new(),
-            selected_installation_id: None,
-            install_target_id: None,
-            search_query: String::new(),
-            outdated_only: false,
-            warnings,
-            last_updated: None,
+            npm: ProviderPackagesData::new(data_rows, warnings),
+            pnpm: ProviderPackagesData::empty_live(),
             io_error: None,
-            query_error: None,
-            storage_error: None,
             host_disconnected: false,
-            selected_row_id: None,
             _table_sub: table_sub,
             _search_sub: search_sub,
             _dialog_input_sub: None,
         }
     }
 
+    pub(super) fn provider(&self, id: PackageProviderId) -> &ProviderPackagesData {
+        match id {
+            PackageProviderId::Npm => &self.npm,
+            PackageProviderId::Pnpm => &self.pnpm,
+        }
+    }
+
+    pub(super) fn provider_mut(&mut self, id: PackageProviderId) -> &mut ProviderPackagesData {
+        match id {
+            PackageProviderId::Npm => &mut self.npm,
+            PackageProviderId::Pnpm => &mut self.pnpm,
+        }
+    }
+
+    pub(super) fn active(&self) -> &ProviderPackagesData {
+        self.provider(self.active_provider)
+    }
+
+    pub(super) fn active_mut(&mut self) -> &mut ProviderPackagesData {
+        self.provider_mut(self.active_provider)
+    }
+
     pub(super) fn next_generation(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.generation
-    }
-
-    pub(super) fn next_data_generation(&mut self) -> u64 {
-        self.data_generation = self.data_generation.wrapping_add(1);
-        self.data_generation
-    }
-
-    pub(super) fn next_outdated_generation(&mut self) -> u64 {
-        self.outdated_generation = self.outdated_generation.wrapping_add(1);
-        self.outdated_generation
-    }
-
-    pub(super) fn next_mutation_generation(&mut self) -> u64 {
-        self.mutation_generation = self.mutation_generation.wrapping_add(1);
-        self.mutation_generation
     }
 
     pub(super) fn sync_locale(
@@ -941,61 +1105,15 @@ impl PackagesSchemaState {
 
     pub(super) fn mark_host_disconnected(&mut self) {
         self.host_disconnected = true;
-        self.querying = false;
-        self.checking_outdated = false;
-        self.mutating = false;
+        for slot in [&mut self.npm, &mut self.pnpm] {
+            slot.querying = false;
+            slot.checking_outdated = false;
+            slot.mutating = false;
+        }
     }
 
     pub(super) fn set_storage_error(&mut self, detail: String) {
-        self.storage_error = Some(detail);
-    }
-
-    pub(super) fn outdated_count_for_current_env(&self) -> usize {
-        count_outdated_for_env(&self.outdated_map, self.selected_installation_id.as_deref())
-    }
-
-    pub(super) fn has_active_filters(&self) -> bool {
-        !self.search_query.is_empty()
-            || self.outdated_only
-            || self.selected_installation_id.is_some()
-    }
-
-    /// 过滤并返回当前可见的已勾选行（筛选隐藏的行绝不参与批量操作）。
-    pub(super) fn visible_checked_items(&self, english: bool) -> Vec<BatchPreviewItem> {
-        self.build_visible_rows(english)
-            .into_iter()
-            .filter(|r| self.checked_row_ids.contains(&r.id))
-            .filter_map(|row| {
-                let npm_bin = row
-                    .cells
-                    .get("npm_bin")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)?;
-                let installation_id = row
-                    .cells
-                    .get("installation_id")
-                    .or_else(|| row.cells.get("runtime_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let (name, _) =
-                    format_cell_value(row.cells.get("name"), copy::unknown_value(english));
-                let (current_version, _) =
-                    format_cell_value(row.cells.get("version"), copy::unknown_value(english));
-                let target_version = self
-                    .outdated_map
-                    .get(&(installation_id.clone(), name.clone()))
-                    .cloned();
-                Some(BatchPreviewItem {
-                    installation_id,
-                    npm_bin,
-                    name,
-                    current_version,
-                    target_version,
-                })
-            })
-            .collect()
+        self.active_mut().storage_error = Some(detail);
     }
 
     /// 过滤并合并 `latest` 可升级状态后原地刷新虚拟表格（保持领域 ID 选中且不抢焦点）。
@@ -1007,13 +1125,14 @@ impl PackagesSchemaState {
             .and_then(first_table_columns)
             .unwrap_or_default();
         let unknown = SharedString::from(copy::unknown_value(english));
-        let rows = self.build_visible_rows(english);
-        let checked = self.checked_row_ids.clone();
-        let outdated = self.outdated_map.clone();
-        let mutating = self.mutating;
-        let has_active_filters = self.has_active_filters();
-        let querying = self.querying;
-        let selected = self.selected_row_id.clone();
+        let active = self.active();
+        let rows = active.build_visible_rows(english);
+        let checked = active.checked_row_ids.clone();
+        let outdated = active.outdated_map.clone();
+        let mutating = active.mutating;
+        let has_active_filters = active.has_active_filters();
+        let querying = active.querying;
+        let selected = active.selected_row_id.clone();
         self.update_table(
             cols,
             rows,
@@ -1029,103 +1148,103 @@ impl PackagesSchemaState {
         );
     }
 
-    fn build_visible_rows(&self, english: bool) -> Vec<TableRow> {
-        filter_visible_rows(
-            &self.data_rows,
-            self.selected_installation_id.as_deref(),
-            &self.search_query,
-            self.outdated_only,
-            self.outdated_checked_once,
-            &self.outdated_map,
-            english,
-        )
-    }
-
-    /// 将启动时读取到的 SQLite 缓存快照应用到表格（仅在尚未收到实时扫描前覆盖）。
+    /// 将启动时读取到的 SQLite 缓存快照应用到对应提供者（仅在尚未收到实时扫描前覆盖）。
     pub(super) fn apply_loaded_snapshot(
         &mut self,
+        provider: PackageProviderId,
         result: Result<Option<PackageSnapshot>, SnapshotStorageError>,
         english: bool,
         cx: &mut Context<Workstation>,
     ) {
-        if self.has_live_scanned {
+        let is_active = self.active_provider == provider;
+        let slot = self.provider_mut(provider);
+        if slot.has_live_scanned {
             return;
         }
+        let mut updated = false;
         match result {
             Ok(Some(snapshot)) => {
-                self.storage_error = None;
+                slot.storage_error = None;
                 let parsed = match parse_table_data(&snapshot.to_table_payload_json()) {
                     Ok(page) => page,
                     Err(err) => {
-                        self.storage_error = Some(err.message);
+                        slot.storage_error = Some(err.message);
                         return;
                     }
                 };
                 let collected_at = format_utc_hms(snapshot.collected_at_ms);
-                self.data_rows = parsed.rows;
-                self.installations = snapshot.installations;
-                self.warnings = parsed.warnings;
-                self.last_updated = Some(collected_at.clone());
-                self.origin = DataOrigin::CachedSnapshot {
+                slot.data_rows = parsed.rows;
+                slot.installations = snapshot.installations;
+                slot.warnings = parsed.warnings;
+                slot.last_updated = Some(collected_at.clone());
+                slot.origin = DataOrigin::CachedSnapshot {
                     generation: snapshot.generation,
                     collected_at,
                 };
-                self.rebuild_visible_table(english, cx);
+                updated = true;
             }
             Ok(None) => {
-                self.storage_error = None;
+                slot.storage_error = None;
             }
             Err(err) => {
-                self.storage_error = Some(err.to_string());
+                slot.storage_error = Some(err.to_string());
             }
+        }
+        if updated && is_active {
+            self.rebuild_visible_table(english, cx);
         }
     }
 
     /// 处理后台宿主返回的实时采集结果，丢弃过期代次并保持旧快照不闪烁。
     pub(super) fn apply_live_query_result(
         &mut self,
+        provider: PackageProviderId,
         result: PackageQueryResult,
         english: bool,
         cx: &mut Context<Workstation>,
     ) -> Option<Result<PackageSnapshot, PackageQueryError>> {
-        if result.generation < self.data_generation {
+        let is_active = self.active_provider == provider;
+        let slot = self.provider_mut(provider);
+        if result.generation < slot.data_generation {
             return None;
         }
-        self.querying = false;
-        self.manual_query = false;
+        slot.querying = false;
+        slot.manual_query = false;
         match result.payload {
             Ok(snapshot) => {
                 let parsed = match parse_table_data(&snapshot.to_table_payload_json()) {
                     Ok(page) => page,
                     Err(err) => {
-                        self.query_error = Some(err.message.clone());
+                        slot.query_error = Some(err.message.clone());
                         return Some(Err(PackageQueryError::Failed(err.message)));
                     }
                 };
-                self.has_live_scanned = true;
-                self.query_error = None;
+                slot.has_live_scanned = true;
+                slot.query_error = None;
                 let collected_at = format_utc_hms(snapshot.collected_at_ms);
                 let valid_ids: HashSet<String> = parsed.rows.iter().map(|r| r.id.clone()).collect();
-                self.checked_row_ids.retain(|id| valid_ids.contains(id));
-                self.data_rows = parsed.rows;
-                self.installations = snapshot.installations.clone();
-                if let Some(ref sel) = self.selected_installation_id
-                    && !self.installations.iter().any(|i| &i.id == sel)
+                slot.checked_row_ids.retain(|id| valid_ids.contains(id));
+                slot.data_rows = parsed.rows;
+                slot.installations = snapshot.installations.clone();
+                if let Some(ref sel) = slot.selected_installation_id
+                    && !slot.installations.iter().any(|i| &i.id == sel)
                 {
-                    self.selected_installation_id = None;
+                    slot.selected_installation_id = None;
                 }
-                self.warnings = parsed.warnings;
-                self.last_updated = Some(collected_at.clone());
-                self.origin = DataOrigin::LiveSnapshot {
+                slot.warnings = parsed.warnings;
+                slot.last_updated = Some(collected_at.clone());
+                slot.origin = DataOrigin::LiveSnapshot {
                     generation: snapshot.generation,
                     collected_at,
                     persisted: false,
                 };
-                self.rebuild_visible_table(english, cx);
+                if is_active {
+                    self.rebuild_visible_table(english, cx);
+                }
                 Some(Ok(snapshot))
             }
             Err(err) => {
-                self.query_error = Some(err.to_string());
+                slot.query_error = Some(err.to_string());
                 Some(Err(err))
             }
         }
@@ -1134,30 +1253,35 @@ impl PackagesSchemaState {
     /// 应用可升级版本检查结果并原地刷新 `latest` 列。
     pub(super) fn apply_outdated_result(
         &mut self,
+        provider: PackageProviderId,
         generation: u64,
         result: Result<(Vec<PackageOutdatedEntry>, Vec<String>), PackageQueryError>,
         english: bool,
         cx: &mut Context<Workstation>,
     ) -> Option<bool> {
-        if generation < self.outdated_generation {
+        let is_active = self.active_provider == provider;
+        let slot = self.provider_mut(provider);
+        if generation < slot.outdated_generation {
             return None;
         }
-        self.checking_outdated = false;
+        slot.checking_outdated = false;
         match result {
             Ok((entries, _warnings)) => {
-                self.outdated_checked_once = true;
-                self.outdated_map.clear();
+                slot.outdated_checked_once = true;
+                slot.outdated_map.clear();
                 for entry in entries {
                     if let Some(latest) = entry.latest {
-                        self.outdated_map
+                        slot.outdated_map
                             .insert((entry.installation_id, entry.name), latest);
                     }
                 }
-                self.rebuild_visible_table(english, cx);
+                if is_active {
+                    self.rebuild_visible_table(english, cx);
+                }
                 Some(true)
             }
             Err(err) => {
-                self.query_error = Some(err.to_string());
+                slot.query_error = Some(err.to_string());
                 Some(false)
             }
         }
@@ -1166,17 +1290,19 @@ impl PackagesSchemaState {
     /// 处理 SQLite 快照提交回执；仅在事务提交成功后标记为已落盘。
     pub(super) fn apply_saved_snapshot(
         &mut self,
+        provider: PackageProviderId,
         request_generation: u64,
         result: Result<u64, SnapshotStorageError>,
     ) {
+        let slot = self.provider_mut(provider);
         match result {
             Ok(committed_gen) => {
-                self.storage_error = None;
+                slot.storage_error = None;
                 if let DataOrigin::LiveSnapshot {
                     generation,
                     persisted,
                     ..
-                } = &mut self.origin
+                } = &mut slot.origin
                     && *generation == request_generation
                 {
                     *generation = committed_gen;
@@ -1184,7 +1310,7 @@ impl PackagesSchemaState {
                 }
             }
             Err(err) => {
-                self.storage_error = Some(err.to_string());
+                slot.storage_error = Some(err.to_string());
             }
         }
     }
@@ -1212,7 +1338,7 @@ impl PackagesSchemaState {
             Ok(Some(text)) => {
                 self.io_error = None;
                 self.source = SchemaSource::ExternalFile;
-                self.last_updated = Some(at);
+                self.active_mut().last_updated = Some(at);
                 let parsed_value: Result<Value, _> = serde_json::from_str(&text);
                 let validated = match parsed_value {
                     Ok(value) => validate_page(&value, &allowlist, SchemaLimits::default()),
@@ -1237,7 +1363,7 @@ impl PackagesSchemaState {
             Ok(None) => {
                 self.io_error = None;
                 self.source = SchemaSource::BuiltinSample;
-                self.last_updated = Some(at);
+                self.active_mut().last_updated = Some(at);
                 let validated = validate_page(
                     &default_packages_schema_json(),
                     &allowlist,
@@ -1289,7 +1415,7 @@ impl PackagesSchemaState {
             next_ix
         });
         if restored.is_none() {
-            self.selected_row_id = None;
+            self.active_mut().selected_row_id = None;
         }
     }
 }
@@ -1405,10 +1531,35 @@ fn format_utc_hms(ms: u64) -> String {
 }
 
 impl Workstation {
+    pub(super) fn switch_packages_provider(
+        &mut self,
+        target: PackageProviderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.packages.active_provider == target {
+            return;
+        }
+        self.packages.active_provider = target;
+        let query = self.packages.active().search_query.clone();
+        self.packages.search_input.update(cx, |input, cx| {
+            input.set_value(query, window, cx);
+        });
+        self.packages.rebuild_visible_table(self.prefs.english, cx);
+        if self.ready
+            && !self.packages.active().has_live_scanned
+            && !self.packages.active().querying
+        {
+            self.refresh_provider_packages(target, false, window, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn clear_package_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.packages.search_query.clear();
-        self.packages.outdated_only = false;
-        self.packages.selected_installation_id = None;
+        let slot = self.packages.active_mut();
+        slot.search_query.clear();
+        slot.outdated_only = false;
+        slot.selected_installation_id = None;
         self.packages.search_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
@@ -1422,10 +1573,11 @@ impl Workstation {
         checked: bool,
         cx: &mut Context<Self>,
     ) {
+        let slot = self.packages.active_mut();
         if checked {
-            self.packages.checked_row_ids.insert(row_id);
+            slot.checked_row_ids.insert(row_id);
         } else {
-            self.packages.checked_row_ids.remove(&row_id);
+            slot.checked_row_ids.remove(&row_id);
         }
         self.packages.rebuild_visible_table(self.prefs.english, cx);
         cx.notify();
@@ -1434,17 +1586,19 @@ impl Workstation {
     pub(super) fn toggle_all_visible_packages(&mut self, select_all: bool, cx: &mut Context<Self>) {
         let visible_ids: Vec<String> = self
             .packages
+            .active()
             .build_visible_rows(self.prefs.english)
             .into_iter()
             .map(|r| r.id)
             .collect();
+        let slot = self.packages.active_mut();
         if select_all {
             for id in visible_ids {
-                self.packages.checked_row_ids.insert(id);
+                slot.checked_row_ids.insert(id);
             }
         } else {
             for id in visible_ids {
-                self.packages.checked_row_ids.remove(&id);
+                slot.checked_row_ids.remove(&id);
             }
         }
         self.packages.rebuild_visible_table(self.prefs.english, cx);
@@ -1489,16 +1643,32 @@ impl Workstation {
         cx: &mut Context<Self>,
     ) {
         self.refresh_packages_schema(manual, window, cx);
-        let data_gen = self.packages.next_data_generation();
-        self.packages.querying = true;
-        self.packages.manual_query = manual;
-        match self.packages_host.request_refresh(data_gen) {
+        let active = self.packages.active_provider;
+        self.refresh_provider_packages(active, manual, window, cx);
+    }
+
+    pub(super) fn refresh_provider_packages(
+        &mut self,
+        provider: PackageProviderId,
+        manual: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let data_gen = {
+            let slot = self.packages.provider_mut(provider);
+            let data_gen = slot.next_data_generation();
+            slot.querying = true;
+            slot.manual_query = manual;
+            data_gen
+        };
+        match self.packages_host.request_refresh(provider.id(), data_gen) {
             Ok(()) => {}
             Err(PackageQueryError::Busy) => {
-                self.packages.querying = false;
-                self.packages.manual_query = false;
                 let msg = copy::packages_query_busy(self.prefs.english);
-                self.packages.query_error = Some(msg.to_owned());
+                let slot = self.packages.provider_mut(provider);
+                slot.querying = false;
+                slot.manual_query = false;
+                slot.query_error = Some(msg.to_owned());
                 if manual {
                     crate::toast::push(
                         window,
@@ -1511,10 +1681,13 @@ impl Workstation {
                 }
             }
             Err(err) => {
-                self.packages.querying = false;
-                self.packages.manual_query = false;
-                self.packages.query_error = Some(err.to_string());
-                if matches!(err, PackageQueryError::ShuttingDown) {
+                let err_text = err.to_string();
+                let is_shutdown = matches!(err, PackageQueryError::ShuttingDown);
+                let slot = self.packages.provider_mut(provider);
+                slot.querying = false;
+                slot.manual_query = false;
+                slot.query_error = Some(err_text);
+                if is_shutdown {
                     self.packages.mark_host_disconnected();
                 }
                 if manual {
@@ -1533,18 +1706,23 @@ impl Workstation {
     }
 
     pub(super) fn check_packages_outdated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.packages.checking_outdated || self.packages.mutating {
-            return;
-        }
-        let generation = self.packages.next_outdated_generation();
-        self.packages.checking_outdated = true;
-        let filter = self.packages.selected_installation_id.clone();
-        if let Err(err) = self
-            .packages_host
-            .request_check_outdated(generation, filter)
+        let provider = self.packages.active_provider;
+        let (generation, filter) = {
+            let slot = self.packages.provider_mut(provider);
+            if slot.checking_outdated || slot.mutating {
+                return;
+            }
+            let generation = slot.next_outdated_generation();
+            slot.checking_outdated = true;
+            (generation, slot.selected_installation_id.clone())
+        };
+        if let Err(err) =
+            self.packages_host
+                .request_check_outdated(provider.id(), generation, filter)
         {
-            self.packages.checking_outdated = false;
-            self.packages.query_error = Some(err.to_string());
+            let slot = self.packages.provider_mut(provider);
+            slot.checking_outdated = false;
+            slot.query_error = Some(err.to_string());
             crate::toast::push(
                 window,
                 cx,
@@ -1563,29 +1741,30 @@ impl Workstation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(target_id) = self.packages.install_target_id.clone() else {
-            return false;
+        let provider = self.packages.active_provider;
+        let (target_id, npm_bin, generation) = {
+            let slot = self.packages.provider_mut(provider);
+            let Some(target_id) = slot.install_target_id.clone() else {
+                return false;
+            };
+            let Some(inst) = slot.installations.iter().find(|i| i.id == target_id) else {
+                return false;
+            };
+            let Some(npm_bin) = inst.npm_bin.clone() else {
+                return false;
+            };
+            let generation = slot.next_mutation_generation();
+            slot.mutating = true;
+            (target_id, npm_bin, generation)
         };
-        let Some(inst) = self
-            .packages
-            .installations
-            .iter()
-            .find(|i| i.id == target_id)
-        else {
-            return false;
-        };
-        let Some(npm_bin) = inst.npm_bin.clone() else {
-            return false;
-        };
-        let generation = self.packages.next_mutation_generation();
-        self.packages.mutating = true;
         self.packages.rebuild_visible_table(self.prefs.english, cx);
-        if let Err(err) = self
-            .packages_host
-            .request_install(generation, target_id, npm_bin, spec)
+        if let Err(err) =
+            self.packages_host
+                .request_install(provider.id(), generation, target_id, npm_bin, spec)
         {
-            self.packages.mutating = false;
-            self.packages.query_error = Some(err.to_string());
+            let slot = self.packages.provider_mut(provider);
+            slot.mutating = false;
+            slot.query_error = Some(err.to_string());
             self.packages.rebuild_visible_table(self.prefs.english, cx);
             crate::toast::push(
                 window,
@@ -1611,18 +1790,25 @@ impl Workstation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let generation = self.packages.next_mutation_generation();
-        self.packages.mutating = true;
+        let provider = self.packages.active_provider;
+        let generation = {
+            let slot = self.packages.provider_mut(provider);
+            let generation = slot.next_mutation_generation();
+            slot.mutating = true;
+            generation
+        };
         self.packages.rebuild_visible_table(self.prefs.english, cx);
         if let Err(err) = self.packages_host.request_upgrade(
+            provider.id(),
             generation,
             installation_id,
             npm_bin,
             name,
             target_version,
         ) {
-            self.packages.mutating = false;
-            self.packages.query_error = Some(err.to_string());
+            let slot = self.packages.provider_mut(provider);
+            slot.mutating = false;
+            slot.query_error = Some(err.to_string());
             self.packages.rebuild_visible_table(self.prefs.english, cx);
             crate::toast::push(
                 window,
@@ -1644,15 +1830,24 @@ impl Workstation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let generation = self.packages.next_mutation_generation();
-        self.packages.mutating = true;
+        let provider = self.packages.active_provider;
+        let generation = {
+            let slot = self.packages.provider_mut(provider);
+            let generation = slot.next_mutation_generation();
+            slot.mutating = true;
+            generation
+        };
         self.packages.rebuild_visible_table(self.prefs.english, cx);
-        if let Err(err) =
-            self.packages_host
-                .request_uninstall(generation, installation_id, npm_bin, name)
-        {
-            self.packages.mutating = false;
-            self.packages.query_error = Some(err.to_string());
+        if let Err(err) = self.packages_host.request_uninstall(
+            provider.id(),
+            generation,
+            installation_id,
+            npm_bin,
+            name,
+        ) {
+            let slot = self.packages.provider_mut(provider);
+            slot.mutating = false;
+            slot.query_error = Some(err.to_string());
             self.packages.rebuild_visible_table(self.prefs.english, cx);
             crate::toast::push(
                 window,
@@ -1673,15 +1868,21 @@ impl Workstation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let generation = self.packages.next_mutation_generation();
-        self.packages.mutating = true;
+        let provider = self.packages.active_provider;
+        let generation = {
+            let slot = self.packages.provider_mut(provider);
+            let generation = slot.next_mutation_generation();
+            slot.mutating = true;
+            generation
+        };
         self.packages.rebuild_visible_table(self.prefs.english, cx);
-        if let Err(err) = self
-            .packages_host
-            .request_batch_mutation(generation, kind, items)
+        if let Err(err) =
+            self.packages_host
+                .request_batch_mutation(provider.id(), generation, kind, items)
         {
-            self.packages.mutating = false;
-            self.packages.query_error = Some(err.to_string());
+            let slot = self.packages.provider_mut(provider);
+            slot.mutating = false;
+            slot.query_error = Some(err.to_string());
             self.packages.rebuild_visible_table(self.prefs.english, cx);
             crate::toast::push(
                 window,
@@ -1695,8 +1896,10 @@ impl Workstation {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_mutation_finished(
         &mut self,
+        provider: PackageProviderId,
         kind: PackageMutationKind,
         target: String,
         installation_id: String,
@@ -1705,16 +1908,16 @@ impl Workstation {
         cx: &mut Context<Self>,
     ) {
         let en = self.prefs.english;
-        self.packages.mutating = false;
+        let is_active = self.packages.active_provider == provider;
+        let slot = self.packages.provider_mut(provider);
+        slot.mutating = false;
         match result {
             Ok(_) => {
                 if matches!(
                     kind,
                     PackageMutationKind::Uninstall | PackageMutationKind::Upgrade
                 ) {
-                    self.packages
-                        .outdated_map
-                        .remove(&(installation_id, target));
+                    slot.outdated_map.remove(&(installation_id, target));
                 }
                 crate::toast::push(
                     window,
@@ -1724,11 +1927,13 @@ impl Workstation {
                     copy::page_title(nexora_core::Page::Packages, en),
                     copy::pkg_mutation_ok(en),
                 );
-                self.refresh_packages_all(false, window, cx);
+                self.refresh_provider_packages(provider, false, window, cx);
             }
             Err(err) => {
-                self.packages.query_error = Some(err.to_string());
-                self.packages.rebuild_visible_table(en, cx);
+                slot.query_error = Some(err.to_string());
+                if is_active {
+                    self.packages.rebuild_visible_table(en, cx);
+                }
                 crate::toast::push(
                     window,
                     cx,
@@ -1741,8 +1946,10 @@ impl Workstation {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_batch_mutation_finished(
         &mut self,
+        provider: PackageProviderId,
         total: usize,
         succeeded: usize,
         failed: Vec<(String, String)>,
@@ -1751,12 +1958,13 @@ impl Workstation {
         cx: &mut Context<Self>,
     ) {
         let en = self.prefs.english;
-        self.packages.mutating = false;
+        let slot = self.packages.provider_mut(provider);
+        slot.mutating = false;
         for key in succeeded_keys {
-            self.packages.outdated_map.remove(&key);
+            slot.outdated_map.remove(&key);
         }
         if failed.is_empty() {
-            self.packages.checked_row_ids.clear();
+            slot.checked_row_ids.clear();
             crate::toast::push(
                 window,
                 cx,
@@ -1771,7 +1979,7 @@ impl Workstation {
             } else {
                 crate::toast::ToastKind::Error
             };
-            self.packages.query_error = Some(
+            slot.query_error = Some(
                 failed
                     .iter()
                     .take(2)
@@ -1788,19 +1996,20 @@ impl Workstation {
                 copy::pkg_batch_done_partial(succeeded, total, failed.len(), en),
             );
         }
-        self.refresh_packages_all(false, window, cx);
+        self.refresh_provider_packages(provider, false, window, cx);
     }
 
     pub(super) fn packages_page(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let en = self.prefs.english;
         let state = &self.packages;
+        let active = state.active();
 
         let title = match &state.page {
             Ok(schema) => schema.title.clone(),
             Err(_) => copy::page_title(nexora_core::Page::Packages, en).to_owned(),
         };
-        let (origin_label, origin_tone) = match &state.origin {
+        let (origin_label, origin_tone) = match &active.origin {
             DataOrigin::SampleFallback => (copy::data_origin_sample(en), kit::Tone::Info),
             DataOrigin::CachedSnapshot { .. } => (copy::data_origin_cached(en), kit::Tone::Warning),
             DataOrigin::LiveSnapshot {
@@ -1811,18 +2020,19 @@ impl Workstation {
             } => (copy::data_origin_live_saved(en), kit::Tone::Success),
         };
 
-        let total_npm_pkgs: usize = state.installations.iter().map(|i| i.package_count).sum();
-        let active_shimmer = if state.mutating {
+        let total_npm_pkgs = state.npm.total_packages();
+        let total_pnpm_pkgs = state.pnpm.total_packages();
+        let active_shimmer = if active.mutating {
             Some(copy::pkg_mutating_busy(en))
-        } else if state.checking_outdated {
+        } else if active.checking_outdated {
             Some(copy::pkg_checking_updates(en))
-        } else if state.querying {
+        } else if active.querying {
             Some(copy::pkg_scanning_empty(en))
         } else {
             None
         };
 
-        // 第 1 行（固定单行高度，禁止换行）：标题 + 提供者 TabBar + 扫光运行态 + 快照状态。
+        // 第 1 行（固定单行高度，禁止换行）：标题 + 并列提供者 TabBar（npm | pnpm）+ 扫光运行态 + 快照状态。
         let provider_header = h_flex()
             .h(rems(2.25))
             .flex_none()
@@ -1848,15 +2058,12 @@ impl Workstation {
                         TabBar::new("packages-provider-tabs")
                             .segmented()
                             .small()
-                            .selected_index(match state.active_provider {
-                                PackageProviderId::Npm => 0,
-                            })
-                            .child(copy::pkg_provider_npm_tab(total_npm_pkgs))
-                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                if *ix == 0 {
-                                    this.packages.active_provider = PackageProviderId::Npm;
-                                    cx.notify();
-                                }
+                            .selected_index(state.active_provider.index())
+                            .child(copy::pkg_provider_tab("npm", total_npm_pkgs))
+                            .child(copy::pkg_provider_tab("pnpm", total_pnpm_pkgs))
+                            .on_click(cx.listener(|this, ix: &usize, w, cx| {
+                                let target = PackageProviderId::from_index(*ix);
+                                this.switch_packages_provider(target, w, cx);
                             })),
                     ),
             )
@@ -1873,7 +2080,7 @@ impl Workstation {
                             .tone(origin_tone),
                     )
                     .when(!narrow && active_shimmer.is_none(), |row| {
-                        if let Some(ts) = state.last_updated.as_ref() {
+                        if let Some(ts) = active.last_updated.as_ref() {
                             row.child(
                                 div()
                                     .flex_none()
@@ -1893,28 +2100,25 @@ impl Workstation {
                     }),
             );
 
-        let body = match state.active_provider {
-            PackageProviderId::Npm => self.render_npm_provider_workspace(narrow, cx),
-        };
-
         v_flex()
             .flex_1()
             .min_h_0()
             .gap_3()
             .child(provider_header)
-            .child(body)
+            .child(self.render_npm_provider_workspace(narrow, cx))
     }
 
     fn render_packages_toolbar(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let en = self.prefs.english;
         let state = &self.packages;
+        let active = state.active();
 
-        let has_writable_env = state.installations.iter().any(|i| i.npm_bin.is_some());
-        let busy_any = state.querying || state.mutating;
-        let checked_visible = state.visible_checked_items(en);
+        let has_writable_env = active.installations.iter().any(|i| i.npm_bin.is_some());
+        let busy_any = active.querying || active.mutating;
+        let checked_visible = active.visible_checked_items(en);
         let has_checked = !checked_visible.is_empty();
-        let outdated_count = state.outdated_count_for_current_env();
+        let outdated_count = active.outdated_count_for_current_env();
 
         let right_actions: AnyElement = if has_checked {
             let count = checked_visible.len();
@@ -1937,7 +2141,7 @@ impl Workstation {
                         .small()
                         .icon(Icon::new(Glyph::ArrowUp).small())
                         .label(copy::pkg_batch_upgrade_btn(count, en))
-                        .disabled(!self.ready || state.mutating)
+                        .disabled(!self.ready || active.mutating)
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.open_batch_mutation_dialog(
                                 PackageMutationKind::Upgrade,
@@ -1953,7 +2157,7 @@ impl Workstation {
                         .small()
                         .icon(Icon::new(Glyph::Trash).small())
                         .label(copy::pkg_batch_uninstall_btn(count, en))
-                        .disabled(!self.ready || state.mutating)
+                        .disabled(!self.ready || active.mutating)
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.open_batch_mutation_dialog(
                                 PackageMutationKind::Uninstall,
@@ -1969,7 +2173,7 @@ impl Workstation {
                         .small()
                         .label(copy::pkg_clear_selection(en))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.packages.checked_row_ids.clear();
+                            this.packages.active_mut().checked_row_ids.clear();
                             this.packages.rebuild_visible_table(this.prefs.english, cx);
                             cx.notify();
                         })),
@@ -2016,7 +2220,7 @@ impl Workstation {
                         .outline()
                         .small()
                         .icon(Icon::new(Glyph::CircleArrowUp).small())
-                        .label(if state.checking_outdated {
+                        .label(if active.checking_outdated {
                             copy::pkg_checking_updates(en)
                         } else {
                             copy::pkg_check_updates_btn(en)
@@ -2024,8 +2228,8 @@ impl Workstation {
                         .disabled(
                             !self.ready
                                 || !has_writable_env
-                                || state.checking_outdated
-                                || state.mutating,
+                                || active.checking_outdated
+                                || active.mutating,
                         )
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.check_packages_outdated(w, cx);
@@ -2066,13 +2270,13 @@ impl Workstation {
                             TabBar::new("packages-filter-tabs")
                                 .segmented()
                                 .small()
-                                .selected_index(if state.outdated_only { 1 } else { 0 })
+                                .selected_index(if active.outdated_only { 1 } else { 0 })
                                 .child(copy::pkg_filter_all(en))
                                 .child(copy::pkg_filter_outdated(outdated_count, en))
                                 .on_click(cx.listener(|this, ix: &usize, _, cx| {
                                     let want_outdated = *ix == 1;
-                                    if this.packages.outdated_only != want_outdated {
-                                        this.packages.outdated_only = want_outdated;
+                                    if this.packages.active().outdated_only != want_outdated {
+                                        this.packages.active_mut().outdated_only = want_outdated;
                                         this.packages.rebuild_visible_table(this.prefs.english, cx);
                                         cx.notify();
                                     }
@@ -2087,6 +2291,7 @@ impl Workstation {
         let t = cx.theme();
         let en = self.prefs.english;
         let state = &self.packages;
+        let active = state.active();
 
         let mut root = v_flex()
             .flex_1()
@@ -2104,7 +2309,7 @@ impl Workstation {
             )));
         }
 
-        if let Some(ref store_err) = state.storage_error {
+        if let Some(ref store_err) = active.storage_error {
             root = root.child(div().flex_none().child(kit::StatusBanner::new(
                 kit::Tone::Warning,
                 Glyph::TriangleAlert,
@@ -2112,7 +2317,7 @@ impl Workstation {
             )));
         }
 
-        if let Some(ref query_err) = state.query_error {
+        if let Some(ref query_err) = active.query_error {
             root = root.child(div().flex_none().child(kit::StatusBanner::new(
                 kit::Tone::Danger,
                 Glyph::TriangleAlert,
@@ -2171,10 +2376,10 @@ impl Workstation {
                 root.child(error_card)
             }
             Ok(schema) => {
-                if !state.warnings.is_empty() {
-                    let msg = if state.warnings.iter().any(|w| w == "runtime_unavailable") {
+                if !active.warnings.is_empty() {
+                    let msg = if active.warnings.iter().any(|w| w == "runtime_unavailable") {
                         copy::runtime_unavailable_warning(en)
-                    } else if state.warnings.iter().any(|w| w == "orphan_npm_prefix") {
+                    } else if active.warnings.iter().any(|w| w == "orphan_npm_prefix") {
                         copy::orphan_prefix_warning(en)
                     } else {
                         copy::schema_partial_warning(en)
@@ -2208,16 +2413,17 @@ impl Workstation {
         let t = cx.theme();
         let en = self.prefs.english;
         let state = &self.packages;
-        let selected_id = state.selected_installation_id.as_deref();
+        let active = state.active();
+        let selected_id = active.selected_installation_id.as_deref();
 
-        if !narrow && state.installations.len() <= 3 {
+        if !narrow && active.installations.len() <= 3 {
             let all_btn = {
                 let btn = Button::new("pkg-env-all")
                     .xsmall()
                     .flex_none()
                     .label(format!("{} ({total_pkgs})", copy::pkg_env_all(en)))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.packages.selected_installation_id = None;
+                        this.packages.active_mut().selected_installation_id = None;
                         this.packages.rebuild_visible_table(this.prefs.english, cx);
                         cx.notify();
                     }));
@@ -2232,7 +2438,7 @@ impl Workstation {
                 .items_center()
                 .gap_1p5()
                 .child(all_btn)
-                .children(state.installations.iter().map(|inst| {
+                .children(active.installations.iter().map(|inst| {
                     let id_clone = inst.id.clone();
                     let is_selected = selected_id == Some(inst.id.as_str());
                     let badge = env_badge_label(inst, en);
@@ -2244,7 +2450,8 @@ impl Workstation {
                             inst.label, badge, inst.package_count
                         ))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.packages.selected_installation_id = Some(id_clone.clone());
+                            this.packages.active_mut().selected_installation_id =
+                                Some(id_clone.clone());
                             this.packages.rebuild_visible_table(this.prefs.english, cx);
                             cx.notify();
                         }));
@@ -2261,7 +2468,7 @@ impl Workstation {
             Some(inst) => format!("{} ({})", inst.label, inst.package_count),
             None => format!("{} ({total_pkgs})", copy::pkg_env_all(en)),
         };
-        let menu_installations = state.installations.clone();
+        let menu_installations = active.installations.clone();
         let current_selected = selected_id.map(str::to_owned);
         let view = cx.weak_entity();
         Button::new("pkg-env-dropdown")
@@ -2287,7 +2494,7 @@ impl Workstation {
                         .checked(current_selected.is_none())
                         .on_click(move |_, _, cx| {
                             let _ = view_all.update(cx, |this, cx| {
-                                this.packages.selected_installation_id = None;
+                                this.packages.active_mut().selected_installation_id = None;
                                 this.packages.rebuild_visible_table(this.prefs.english, cx);
                                 cx.notify();
                             });
@@ -2309,7 +2516,8 @@ impl Workstation {
                         .checked(is_selected)
                         .on_click(move |_, _, cx| {
                             let _ = view_item.update(cx, |this, cx| {
-                                this.packages.selected_installation_id = Some(id_clone.clone());
+                                this.packages.active_mut().selected_installation_id =
+                                    Some(id_clone.clone());
                                 this.packages.rebuild_visible_table(this.prefs.english, cx);
                                 cx.notify();
                             });
@@ -2327,9 +2535,11 @@ impl Workstation {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let en = self.prefs.english;
+        let provider = self.packages.active_provider;
+        let active = self.packages.active();
         let popover_envs: Vec<NpmInstallation> = match active_inst {
             Some(inst) => vec![inst.clone()],
-            None => self.packages.installations.clone(),
+            None => active.installations.clone(),
         };
         let view_for_popover = cx.weak_entity();
         kit::apply_elevated_surface(
@@ -2359,13 +2569,14 @@ impl Workstation {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.foreground)
-                        .child(copy::pkg_paths_popover_title(en)),
+                        .child(copy::pkg_paths_popover_title_for(
+                            provider.display_name(),
+                            en,
+                        )),
                 )
-                .children(
-                    popover_envs.iter().map(|inst| {
-                        render_popover_env_card(inst, en, view_for_popover.clone(), cx)
-                    }),
-                )
+                .children(popover_envs.iter().map(|inst| {
+                    render_popover_env_card(provider, inst, en, view_for_popover.clone(), cx)
+                }))
         })
     }
 
@@ -2374,7 +2585,8 @@ impl Workstation {
         let t = cx.theme();
         let palette = cx.global::<theme::Palette>();
         let en = self.prefs.english;
-        let state = &self.packages;
+        let provider = self.packages.active_provider;
+        let active = self.packages.active();
 
         let bar = h_flex()
             .h(rems(2.25))
@@ -2389,7 +2601,7 @@ impl Workstation {
             .gap_3()
             .overflow_hidden();
 
-        if state.installations.is_empty() {
+        if active.installations.is_empty() {
             return bar.child(
                 div()
                     .flex_1()
@@ -2397,20 +2609,24 @@ impl Workstation {
                     .text_xs()
                     .text_color(t.muted_foreground)
                     .truncate()
-                    .child(copy::pkg_no_installations(en)),
+                    .child(copy::pkg_no_installations_for(provider.display_name(), en)),
             );
         }
 
-        let selected_id = state.selected_installation_id.as_deref();
+        let selected_id = active.selected_installation_id.as_deref();
         let active_inst =
-            selected_id.and_then(|id| state.installations.iter().find(|i| i.id == id));
-        let total_pkgs: usize = state.installations.iter().map(|i| i.package_count).sum();
+            selected_id.and_then(|id| active.installations.iter().find(|i| i.id == id));
+        let total_pkgs: usize = active.installations.iter().map(|i| i.package_count).sum();
         let path_hint = match active_inst {
             Some(inst) => inst
                 .npm_bin
                 .clone()
                 .unwrap_or_else(|| inst.global_node_modules.clone()),
-            None => copy::pkg_paths_detected(state.installations.len(), en),
+            None => copy::pkg_paths_detected_for(
+                provider.display_name(),
+                active.installations.len(),
+                en,
+            ),
         };
 
         let right_controls = h_flex()
@@ -2466,7 +2682,13 @@ impl Workstation {
 }
 
 fn env_badge_label(inst: &NpmInstallation, english: bool) -> &'static str {
-    if inst.node_version.is_none() {
+    if inst.provider == nexora_core::PACKAGE_PROVIDER_PNPM {
+        if inst.active {
+            copy::pkg_env_active_badge(english)
+        } else {
+            copy::pkg_env_secondary_badge(english)
+        }
+    } else if inst.node_version.is_none() {
         copy::pkg_env_orphan_badge(english)
     } else if inst.active {
         copy::pkg_env_active_badge(english)
@@ -2476,6 +2698,7 @@ fn env_badge_label(inst: &NpmInstallation, english: bool) -> &'static str {
 }
 
 fn render_popover_env_card(
+    provider: PackageProviderId,
     inst: &NpmInstallation,
     en: bool,
     view_open: WeakEntity<Workstation>,
@@ -2542,7 +2765,7 @@ fn render_popover_env_card(
         )
         .child(popover_path_row(
             SharedString::from(format!("popover-copy-npm-{}", inst.id)),
-            copy::pkg_npm_path_label(en),
+            copy::pkg_bin_path_label(provider.display_name(), en),
             npm_text,
             npm_copy,
             en,
@@ -2570,7 +2793,7 @@ fn render_popover_env_card(
 
 fn popover_path_row(
     id: SharedString,
-    label: &'static str,
+    label: impl Into<SharedString>,
     display: String,
     copy_value: Option<String>,
     en: bool,
@@ -2579,7 +2802,12 @@ fn popover_path_row(
     let t = cx.theme();
     v_flex()
         .gap_0p5()
-        .child(div().text_xs().text_color(t.muted_foreground).child(label))
+        .child(
+            div()
+                .text_xs()
+                .text_color(t.muted_foreground)
+                .child(label.into()),
+        )
         .child(
             h_flex()
                 .items_start()

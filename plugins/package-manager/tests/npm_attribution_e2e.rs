@@ -14,6 +14,7 @@ use nexora_plugin_runtime::{
 };
 use nexora_protocol::{ErrorCode, PROTOCOL_VERSION, UI_SCHEMA_VERSION};
 use nexora_provider_npm::{NpmCommandRunner, NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
+use nexora_provider_pnpm::{PLUGIN_ID as PNPM_PLUGIN_ID, PnpmCommandRunner, PnpmProviderPlugin};
 use nexora_runtime_builtin::BuiltinRuntime;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -178,6 +179,47 @@ fn npm_manifest() -> PluginManifest {
     }
 }
 
+fn pnpm_manifest() -> PluginManifest {
+    PluginManifest {
+        id: PNPM_PLUGIN_ID.to_owned(),
+        name: "pnpm Provider".to_owned(),
+        version: "0.1.0".to_owned(),
+        kind: PluginKind::Provider,
+        protocol: PROTOCOL_VERSION,
+        ui_schema: UI_SCHEMA_VERSION,
+        runtime: RuntimeKind::Builtin,
+        activation_events: vec!["onService:provider.pnpm.list".to_owned()],
+        allowed_services: vec![
+            "env.path.resolve".to_owned(),
+            "runtime.node.list".to_owned(),
+        ],
+        views: Vec::new(),
+        commands: Vec::new(),
+        services: vec![
+            ServiceContribution {
+                id: "provider.pnpm.list".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            ServiceContribution {
+                id: "provider.pnpm.outdated".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            ServiceContribution {
+                id: "provider.pnpm.install".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            ServiceContribution {
+                id: "provider.pnpm.uninstall".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            ServiceContribution {
+                id: "provider.pnpm.upgrade".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        ],
+    }
+}
+
 fn packages_manifest() -> PluginManifest {
     PluginManifest {
         id: PACKAGES_PLUGIN_ID.to_owned(),
@@ -197,6 +239,11 @@ fn packages_manifest() -> PluginManifest {
             "provider.npm.install".to_owned(),
             "provider.npm.uninstall".to_owned(),
             "provider.npm.upgrade".to_owned(),
+            "provider.pnpm.list".to_owned(),
+            "provider.pnpm.outdated".to_owned(),
+            "provider.pnpm.install".to_owned(),
+            "provider.pnpm.uninstall".to_owned(),
+            "provider.pnpm.upgrade".to_owned(),
         ],
         views: vec![ViewContribution {
             id: VIEW_PACKAGES.to_owned(),
@@ -231,10 +278,11 @@ fn packages_manifest() -> PluginManifest {
     }
 }
 
-fn build_host_with_runner(
+fn build_host_with_runners(
     path_dirs: Option<Vec<PathBuf>>,
     with_runtime: bool,
-    runner: Option<Arc<dyn NpmCommandRunner>>,
+    npm_runner: Option<Arc<dyn NpmCommandRunner>>,
+    pnpm_runner: Option<Arc<dyn PnpmCommandRunner>>,
 ) -> PluginHost {
     let mut registry = PluginRegistry::new();
     let builtin = BuiltinRuntime::new();
@@ -243,11 +291,16 @@ fn build_host_with_runner(
     builtin.register_handler(PACKAGES_PLUGIN_ID, Arc::new(PackageManagerPlugin));
 
     registry.register(npm_manifest()).expect("注册 npm 插件");
-    let npm = match runner {
+    let npm = match npm_runner {
         Some(r) => NpmProviderPlugin::with_runner(r),
         None => NpmProviderPlugin::default(),
     };
     builtin.register_handler(NPM_PLUGIN_ID, Arc::new(npm));
+
+    if let Some(r) = pnpm_runner {
+        registry.register(pnpm_manifest()).expect("注册 pnpm 插件");
+        builtin.register_handler(PNPM_PLUGIN_ID, Arc::new(PnpmProviderPlugin::with_runner(r)));
+    }
 
     if let Some(dirs) = path_dirs {
         registry.register(env_manifest()).expect("注册环境插件");
@@ -270,6 +323,14 @@ fn build_host_with_runner(
     }
 
     PluginHost::new(registry, Some(Arc::new(builtin)), None)
+}
+
+fn build_host_with_runner(
+    path_dirs: Option<Vec<PathBuf>>,
+    with_runtime: bool,
+    runner: Option<Arc<dyn NpmCommandRunner>>,
+) -> PluginHost {
+    build_host_with_runners(path_dirs, with_runtime, runner, None)
 }
 
 fn build_host(path_dirs: Option<Vec<PathBuf>>, with_runtime: bool) -> PluginHost {
@@ -843,6 +904,229 @@ async fn colocated_node_root_excludes_bundled_npm_and_corepack() {
         .filter_map(|u| u["name"].as_str())
         .collect();
     assert_eq!(outdated_names, vec!["typescript"]);
+
+    host.shutdown_all(Duration::from_secs(2)).await;
+}
+
+struct RecordingPnpmRunner {
+    global_root: PathBuf,
+    outdated_calls: Mutex<usize>,
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl PnpmCommandRunner for RecordingPnpmRunner {
+    fn version(&self, _pnpm_bin: &Path) -> Option<String> {
+        Some("10.28.0".to_owned())
+    }
+
+    fn global_root(&self, _pnpm_bin: &Path) -> Option<PathBuf> {
+        Some(self.global_root.clone())
+    }
+
+    fn outdated_json(&self, _pnpm_bin: &Path, _timeout: Duration) -> Result<Value, String> {
+        *self.outdated_calls.lock().expect("lock") += 1;
+        Ok(json!({
+            "tsx": {
+                "current": "4.19.0",
+                "latest": "4.20.0",
+                "wanted": "4.19.3"
+            }
+        }))
+    }
+
+    fn run_mutation(
+        &self,
+        _pnpm_bin: &Path,
+        args: &[String],
+        _timeout: Duration,
+    ) -> Result<String, String> {
+        self.calls.lock().expect("lock").push(args.to_vec());
+        Ok("ok".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn pnpm_provider_lists_checks_outdated_and_runs_confirmed_mutations() {
+    let tmp = TempDir::new("pnpm-e2e");
+    let pnpm_dir = tmp.path().join("pnpm-home");
+    fs::create_dir_all(&pnpm_dir).expect("创建 pnpm 目录");
+    #[cfg(windows)]
+    write_file(&pnpm_dir.join("pnpm.cmd"), "synthetic");
+    #[cfg(not(windows))]
+    write_file(&pnpm_dir.join("pnpm"), "synthetic");
+
+    let global_prefix = pnpm_dir.join("global").join("5");
+    let global_root = global_prefix.join("node_modules");
+
+    let runner = Arc::new(RecordingPnpmRunner {
+        global_root: global_root.clone(),
+        outdated_calls: Mutex::new(0),
+        calls: Mutex::new(Vec::new()),
+    });
+    let host = build_host_with_runners(Some(vec![pnpm_dir]), true, None, Some(runner.clone()));
+
+    // 未知提供者必须返回 InvalidParams。
+    let bad_provider = host
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({ "provider": "cargo" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("未知提供者必须被拒绝");
+    assert!(
+        matches!(bad_provider, HostError::Rpc(ref rpc) if rpc.error_code() == ErrorCode::InvalidParams)
+    );
+
+    // 场景 1：尚未创建 global/5 目录时仍保留 pnpm 安装条目（0 个包），且跳过 outdated 命令避免 ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND。
+    let initial = host
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({ "provider": "pnpm" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("空 pnpm 环境查询应成功");
+    let insts = initial["installations"]
+        .as_array()
+        .expect("installations 数组");
+    assert_eq!(insts.len(), 1);
+    assert_eq!(insts[0]["provider"], "pnpm");
+    assert_eq!(insts[0]["package_count"], 0);
+    assert_eq!(initial["rows"].as_array().expect("rows 数组").len(), 0);
+
+    let skip_outdated = host
+        .invoke_service(
+            SERVICE_PACKAGES_OUTDATED,
+            "^1.0",
+            json!({ "provider": "pnpm" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("缺少 package.json 时 outdated 应安全跳过");
+    assert_eq!(
+        skip_outdated["updates"]
+            .as_array()
+            .expect("updates 数组")
+            .len(),
+        0
+    );
+    assert_eq!(*runner.outdated_calls.lock().expect("lock"), 0);
+
+    // 场景 2：创建 global/5/package.json 与全局包（同时放入 .bin/.pnpm 干扰项）。
+    write_file(
+        &global_prefix.join("package.json"),
+        r#"{"dependencies":{}}"#,
+    );
+    write_file(&global_root.join(".bin").join("tsx"), "shim");
+    write_file(&global_root.join(".pnpm").join("store"), "internal");
+    write_file(
+        &global_root.join("tsx").join("package.json"),
+        &json!({ "name": "tsx", "version": "4.19.0" }).to_string(),
+    );
+    write_file(
+        &global_root.join("@antfu").join("ni").join("package.json"),
+        &json!({ "name": "@antfu/ni", "version": "0.24.0" }).to_string(),
+    );
+
+    let listed = host
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({ "provider": "pnpm" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("pnpm 列表查询应成功");
+    let rows = listed["rows"].as_array().expect("rows 数组");
+    assert_eq!(rows.len(), 2, "应忽略 .bin 与 .pnpm 目录");
+    assert_eq!(rows[0]["name"], "@antfu/ni");
+    assert!(
+        rows[0]["id"]
+            .as_str()
+            .expect("id")
+            .starts_with("pnpm:global:")
+    );
+    assert_eq!(rows[1]["name"], "tsx");
+
+    let outdated = host
+        .invoke_service(
+            SERVICE_PACKAGES_OUTDATED,
+            "^1.0",
+            json!({ "provider": "pnpm" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("pnpm outdated 应成功");
+    let updates = outdated["updates"].as_array().expect("updates 数组");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["name"], "tsx");
+    assert_eq!(updates[0]["latest"], "4.20.0");
+    assert_eq!(*runner.outdated_calls.lock().expect("lock"), 1);
+
+    let pnpm_bin = insts[0]["npm_bin"].as_str().expect("pnpm_bin");
+
+    // 未确认写操作必须被拒绝。
+    let denied = host
+        .invoke_service(
+            SERVICE_PACKAGES_INSTALL,
+            "^1.0",
+            json!({ "provider": "pnpm", "pnpm_bin": pnpm_bin, "spec": "eslint", "confirmed": false }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("未确认 pnpm 写操作必须拒绝");
+    assert!(
+        matches!(denied, HostError::Rpc(ref rpc) if rpc.error_code() == ErrorCode::PermissionDenied)
+    );
+
+    // 非法参数必须被拒绝。
+    let bad_spec = host
+        .invoke_service(
+            SERVICE_PACKAGES_INSTALL,
+            "^1.0",
+            json!({ "provider": "pnpm", "pnpm_bin": pnpm_bin, "spec": "--global-dir=C:/evil", "confirmed": true }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("非法 pnpm spec 必须拒绝");
+    assert!(
+        matches!(bad_spec, HostError::Rpc(ref rpc) if rpc.error_code() == ErrorCode::InvalidParams)
+    );
+
+    // 已确认写操作使用 add -g -- / remove -g --。
+    host.invoke_service(
+        SERVICE_PACKAGES_INSTALL,
+        "^1.0",
+        json!({ "provider": "pnpm", "pnpm_bin": pnpm_bin, "spec": "@antfu/ni@0.24.0", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("pnpm install 应成功");
+    host.invoke_service(
+        SERVICE_PACKAGES_UPGRADE,
+        "^1.0",
+        json!({ "provider": "pnpm", "pnpm_bin": pnpm_bin, "name": "tsx", "target_version": "4.20.0", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("pnpm upgrade 应成功");
+    host.invoke_service(
+        SERVICE_PACKAGES_UNINSTALL,
+        "^1.0",
+        json!({ "provider": "pnpm", "pnpm_bin": pnpm_bin, "name": "tsx", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("pnpm uninstall 应成功");
+
+    let recorded = runner.calls.lock().expect("lock").clone();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0], vec!["add", "-g", "--", "@antfu/ni@0.24.0"]);
+    assert_eq!(recorded[1], vec!["add", "-g", "--", "tsx@4.20.0"]);
+    assert_eq!(recorded[2], vec!["remove", "-g", "--", "tsx"]);
 
     host.shutdown_all(Duration::from_secs(2)).await;
 }

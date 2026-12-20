@@ -12,10 +12,11 @@ pub use registry::{
 };
 pub use releases::{REPOSITORY, Release, ReleaseInfo, UpdateWorker, Updates, start_updates};
 pub use snapshots::{
-    DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, NpmInstallation, PackageBatchMutationItem,
-    PackageHostEvent, PackageMutationKind, PackageMutationRequest, PackageOutdatedEntry,
-    PackageQueryError, PackageQueryExecutor, PackageQueryResult, PackageSnapshot, PackagesHost,
-    PackagesHostWorker, SnapshotStorageError, open_local_directory, start_packages_host,
+    DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, NpmInstallation, PACKAGE_PROVIDER_NPM,
+    PACKAGE_PROVIDER_PNPM, PackageBatchMutationItem, PackageHostEvent, PackageMutationKind,
+    PackageMutationRequest, PackageOutdatedEntry, PackageQueryError, PackageQueryExecutor,
+    PackageQueryResult, PackageSnapshot, PackagesHost, PackagesHostWorker, SnapshotStorageError,
+    open_local_directory, start_packages_host,
 };
 use std::{io, thread, time::SystemTime};
 pub use updater::{PendingInstall, UpdateFailure, cleanup_stale_updates};
@@ -243,8 +244,8 @@ pub enum Job {
     Check,
     /// 按指定视图代次号加载便携目录 `./views/packages.json` 声明式视图。
     LoadViewSchema(u64),
-    /// 从 `./state.db` 加载最近一次已提交的软件包快照。
-    LoadPackageSnapshot,
+    /// 从 `./state.db` 加载指定来源最近一次已提交的软件包快照。
+    LoadPackageSnapshot(&'static str),
     /// 将指定代次的软件包快照事务性写入 `./state.db`。
     SavePackageSnapshot(u64),
 }
@@ -289,6 +290,7 @@ pub enum Event {
     /// 启动时从 `./state.db` 加载缓存软件包快照的回执。
     PackageSnapshotLoaded {
         id: u64,
+        source: &'static str,
         at: SystemTime,
         result: Result<Option<PackageSnapshot>, SnapshotStorageError>,
         logged: bool,
@@ -296,6 +298,7 @@ pub enum Event {
     /// 软件包快照事务性提交结果（成功时携带数据库确认的代次号）。
     PackageSnapshotSaved {
         id: u64,
+        source: String,
         generation: u64,
         at: SystemTime,
         result: Result<u64, SnapshotStorageError>,
@@ -316,6 +319,13 @@ pub trait Storage: Send + 'static {
     /// 从 `./state.db` 加载最新可见软件包快照；数据库不存在时返回 `Ok(None)`。
     fn load_package_snapshot(&mut self) -> Result<Option<PackageSnapshot>, SnapshotStorageError> {
         Ok(None)
+    }
+    /// 从 `./state.db` 按指定提供者来源加载最新可见软件包快照。
+    fn load_package_snapshot_for(
+        &mut self,
+        _source: &str,
+    ) -> Result<Option<PackageSnapshot>, SnapshotStorageError> {
+        self.load_package_snapshot()
     }
     /// 事务性写入软件包快照并在提交成功后返回确认代次号。
     fn save_package_snapshot(
@@ -429,18 +439,24 @@ pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>
                             logged,
                         });
                     }
-                    Job::LoadPackageSnapshot => {
-                        let result = storage.load_package_snapshot();
+                    Job::LoadPackageSnapshot(source) => {
+                        let result = storage.load_package_snapshot_for(source);
                         let at = SystemTime::now();
                         let logged = storage.record(at, job, result.is_ok()).is_ok();
                         let _ = output.send_blocking(Event::PackageSnapshotLoaded {
                             id,
+                            source,
                             at,
                             result,
                             logged,
                         });
                     }
                     Job::SavePackageSnapshot(generation) => {
+                        let source = item
+                            .snapshot
+                            .as_ref()
+                            .map(|s| s.source.clone())
+                            .unwrap_or_else(|| DEFAULT_PACKAGES_SOURCE.to_owned());
                         let result = match item.snapshot.as_ref() {
                             Some(snapshot) => storage.save_package_snapshot(snapshot),
                             None => Err(SnapshotStorageError::Validation(
@@ -451,6 +467,7 @@ pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>
                         let logged = storage.record(at, job, result.is_ok()).is_ok();
                         let _ = output.send_blocking(Event::PackageSnapshotSaved {
                             id,
+                            source,
                             generation,
                             at,
                             result,

@@ -15,8 +15,9 @@ use gpui_kit::{
     *,
 };
 use nexora_core::{
-    Command, Commands, Event, Job, PackageHostEvent, PackageQueryResult, PackagesHost, Page,
-    Preferences, Receipt, Receiver, Release, ThemePreset, Updates,
+    Command, Commands, Event, Job, PACKAGE_PROVIDER_NPM, PACKAGE_PROVIDER_PNPM, PackageHostEvent,
+    PackageQueryResult, PackagesHost, Page, Preferences, Receipt, Receiver, Release, ThemePreset,
+    Updates,
 };
 use settings::SettingsSection;
 use std::{
@@ -253,7 +254,10 @@ impl Workstation {
                 if self.page != page {
                     self.page = page;
                     self.page_epoch = self.page_epoch.wrapping_add(1);
-                    if page == Page::Packages && self.ready && !self.packages.has_live_scanned {
+                    if page == Page::Packages
+                        && self.ready
+                        && !self.packages.active().has_live_scanned
+                    {
                         self.refresh_packages_all(false, window, cx);
                     }
                 }
@@ -349,9 +353,31 @@ impl Workstation {
                             }
                         }
                         self.refresh_packages_schema(false, window, cx);
-                        self.send(Command::Run(Job::LoadPackageSnapshot), window, cx);
-                        if !self.packages.has_live_scanned {
-                            self.refresh_packages_all(false, window, cx);
+                        self.send(
+                            Command::Run(Job::LoadPackageSnapshot(PACKAGE_PROVIDER_NPM)),
+                            window,
+                            cx,
+                        );
+                        self.send(
+                            Command::Run(Job::LoadPackageSnapshot(PACKAGE_PROVIDER_PNPM)),
+                            window,
+                            cx,
+                        );
+                        if !self.packages.npm.has_live_scanned {
+                            self.refresh_provider_packages(
+                                schema_view::PackageProviderId::Npm,
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                        if !self.packages.pnpm.has_live_scanned {
+                            self.refresh_provider_packages(
+                                schema_view::PackageProviderId::Pnpm,
+                                false,
+                                window,
+                                cx,
+                            );
                         }
                         if self.prefs.auto_check_updates {
                             self.updates.check(self.prefs.auto_download_updates);
@@ -446,6 +472,7 @@ impl Workstation {
             }
             Event::PackageSnapshotLoaded {
                 id,
+                source,
                 at,
                 result,
                 logged,
@@ -456,10 +483,12 @@ impl Workstation {
                 let s = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
                 let time = format!("{:02}:{:02}:{:02}", s / 3600 % 24, s / 60 % 60, s % 60);
                 let success = result.is_ok();
-                self.packages.apply_loaded_snapshot(result, en, cx);
+                let provider = schema_view::PackageProviderId::from_source(source);
+                self.packages
+                    .apply_loaded_snapshot(provider, result, en, cx);
                 self.history.push_front(Entry {
                     id,
-                    job: Job::LoadPackageSnapshot,
+                    job: Job::LoadPackageSnapshot(source),
                     time,
                     success,
                     logged,
@@ -468,6 +497,7 @@ impl Workstation {
             }
             Event::PackageSnapshotSaved {
                 id,
+                source,
                 generation,
                 at,
                 result,
@@ -479,7 +509,9 @@ impl Workstation {
                 let s = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
                 let time = format!("{:02}:{:02}:{:02}", s / 3600 % 24, s / 60 % 60, s % 60);
                 let success = result.is_ok();
-                self.packages.apply_saved_snapshot(generation, result);
+                let provider = schema_view::PackageProviderId::from_source(&source);
+                self.packages
+                    .apply_saved_snapshot(provider, generation, result);
                 if !success {
                     toast::push(
                         window,
@@ -511,11 +543,16 @@ impl Workstation {
     ) {
         match event {
             PackageHostEvent::Refreshed(result) => self.receive_packages(result, window, cx),
-            PackageHostEvent::OutdatedChecked { generation, result } => {
+            PackageHostEvent::OutdatedChecked {
+                provider,
+                generation,
+                result,
+            } => {
                 let en = self.prefs.english;
-                if let Some(ok) = self
-                    .packages
-                    .apply_outdated_result(generation, result, en, cx)
+                let provider_id = schema_view::PackageProviderId::from_source(&provider);
+                if let Some(ok) =
+                    self.packages
+                        .apply_outdated_result(provider_id, generation, result, en, cx)
                 {
                     let (kind, msg) = if ok {
                         (toast::ToastKind::Success, copy::pkg_outdated_done(en))
@@ -534,23 +571,36 @@ impl Workstation {
                 cx.notify();
             }
             PackageHostEvent::MutationFinished {
+                provider,
                 kind,
                 target,
                 installation_id,
                 result,
                 ..
             } => {
-                self.handle_mutation_finished(kind, target, installation_id, result, window, cx);
+                let provider_id = schema_view::PackageProviderId::from_source(&provider);
+                self.handle_mutation_finished(
+                    provider_id,
+                    kind,
+                    target,
+                    installation_id,
+                    result,
+                    window,
+                    cx,
+                );
                 cx.notify();
             }
             PackageHostEvent::BatchMutationFinished {
+                provider,
                 total,
                 succeeded,
                 failed,
                 succeeded_keys,
                 ..
             } => {
+                let provider_id = schema_view::PackageProviderId::from_source(&provider);
                 self.handle_batch_mutation_finished(
+                    provider_id,
                     total,
                     succeeded,
                     failed,
@@ -570,8 +620,12 @@ impl Workstation {
         cx: &mut Context<Self>,
     ) {
         let en = self.prefs.english;
-        let was_manual = self.packages.manual_query;
-        match self.packages.apply_live_query_result(result, en, cx) {
+        let provider_id = schema_view::PackageProviderId::from_source(&result.provider);
+        let was_manual = self.packages.provider(provider_id).manual_query;
+        match self
+            .packages
+            .apply_live_query_result(provider_id, result, en, cx)
+        {
             Some(Ok(snapshot)) => {
                 if self.commands.save_package_snapshot(snapshot).is_err() {
                     self.packages

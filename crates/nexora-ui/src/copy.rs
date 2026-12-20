@@ -30,7 +30,7 @@ pub const fn job_label(job: Job, english: bool) -> &'static str {
         Job::Check => tr(english, "检查便携目录", "Check portable folder"),
         Job::Save(_) => tr(english, "保存偏好设置", "Save preferences"),
         Job::LoadViewSchema(_) => tr(english, "刷新软件包视图", "Reload packages view"),
-        Job::LoadPackageSnapshot => tr(english, "读取缓存快照", "Load cached snapshot"),
+        Job::LoadPackageSnapshot(_) => tr(english, "读取缓存快照", "Load cached snapshot"),
         Job::SavePackageSnapshot(_) => tr(english, "保存软件包快照", "Save package snapshot"),
     }
 }
@@ -41,7 +41,7 @@ pub const fn job_code(job: Job) -> &'static str {
         Job::Check => "portable.check",
         Job::Save(_) => "settings.save",
         Job::LoadViewSchema(_) => "view.schema.load",
-        Job::LoadPackageSnapshot => "snapshot.load",
+        Job::LoadPackageSnapshot(_) => "snapshot.load",
         Job::SavePackageSnapshot(_) => "snapshot.save",
     }
 }
@@ -232,14 +232,6 @@ pub const fn pkg_paths_popover_btn(english: bool) -> &'static str {
     tr(english, "路径详情", "Paths")
 }
 
-pub const fn pkg_paths_popover_title(english: bool) -> &'static str {
-    tr(
-        english,
-        "检测到的 npm 环境路径",
-        "Detected npm environment paths",
-    )
-}
-
 pub const fn pkg_open_dir_btn(english: bool) -> &'static str {
     tr(english, "打开目录", "Open folder")
 }
@@ -324,20 +316,70 @@ pub fn pkg_filter_outdated(count: usize, english: bool) -> String {
     }
 }
 
-pub fn pkg_paths_detected(count: usize, english: bool) -> String {
+pub fn pkg_paths_detected_for(provider: &str, count: usize, english: bool) -> String {
     if english {
-        format!("Detected {count} npm paths")
+        format!("Detected {count} {provider} paths")
     } else {
-        format!("已检测到 {count} 个 npm 路径")
+        format!("已检测到 {count} 个 {provider} 路径")
     }
 }
 
-pub const fn pkg_no_installations(english: bool) -> &'static str {
-    tr(
-        english,
-        "尚未检测到可用的 npm 安装路径，请点击刷新扫描或确认系统已安装 Node.js。",
-        "No npm installation paths detected yet. Refresh to scan or verify Node.js is installed.",
-    )
+pub fn pkg_no_installations_for(provider: &str, english: bool) -> String {
+    if english {
+        format!("No {provider} installation paths detected yet. Refresh to scan.")
+    } else {
+        format!("尚未检测到可用的 {provider} 安装路径，请点击刷新扫描。")
+    }
+}
+
+pub fn pkg_paths_popover_title_for(provider: &str, english: bool) -> String {
+    if english {
+        format!("Detected {provider} environment paths")
+    } else {
+        format!("检测到的 {provider} 环境路径")
+    }
+}
+
+pub fn pkg_bin_path_label(provider: &str, english: bool) -> String {
+    if english {
+        format!("{provider} path")
+    } else {
+        format!("{provider} 路径")
+    }
+}
+
+pub fn pkg_install_dialog_title_for(provider: &str, english: bool) -> String {
+    if english {
+        format!("Install global {provider} package")
+    } else {
+        format!("安装全局 {provider} 软件包")
+    }
+}
+
+pub fn pkg_target_env_label_for(provider: &str, english: bool) -> String {
+    if english {
+        format!("Target {provider} environment and path")
+    } else {
+        format!("目标 {provider} 环境与路径")
+    }
+}
+
+pub fn pkg_uninstall_warn_for(provider: &str, english: bool) -> String {
+    if english {
+        format!(
+            "This removes the package from the selected global {provider} prefix. Canceling makes no changes."
+        )
+    } else {
+        format!("此操作将从所选 {provider} 全局前缀中移除该包，取消不会产生任何系统修改。")
+    }
+}
+
+pub fn pkg_provider_tab(name: &str, count: usize) -> String {
+    if count > 0 {
+        format!("{name} ({count})")
+    } else {
+        name.to_owned()
+    }
 }
 
 pub const fn pkg_upgrade_btn(english: bool) -> &'static str {
@@ -364,10 +406,6 @@ pub const fn pkg_latest_current(english: bool) -> &'static str {
     tr(english, "最新", "Up to date")
 }
 
-pub const fn pkg_install_dialog_title(english: bool) -> &'static str {
-    tr(english, "安装全局 npm 软件包", "Install global npm package")
-}
-
 pub const fn pkg_install_spec_label(english: bool) -> &'static str {
     tr(
         english,
@@ -378,14 +416,6 @@ pub const fn pkg_install_spec_label(english: bool) -> &'static str {
 
 pub const fn pkg_install_spec_placeholder(english: bool) -> &'static str {
     tr(english, "例如 typescript", "e.g. typescript")
-}
-
-pub const fn pkg_target_env_label(english: bool) -> &'static str {
-    tr(
-        english,
-        "目标 npm 环境与路径",
-        "Target npm environment and path",
-    )
 }
 
 pub const fn pkg_command_preview_label(english: bool) -> &'static str {
@@ -414,14 +444,6 @@ pub const fn pkg_upgrade_dialog_title(english: bool) -> &'static str {
 
 pub const fn pkg_uninstall_dialog_title(english: bool) -> &'static str {
     tr(english, "卸载全局软件包", "Uninstall global package")
-}
-
-pub const fn pkg_uninstall_warn(english: bool) -> &'static str {
-    tr(
-        english,
-        "此操作将从所选 npm 全局前缀中移除该包，取消不会产生任何系统修改。",
-        "This removes the package from the selected global npm prefix. Canceling makes no changes.",
-    )
 }
 
 pub const fn pkg_mutating_busy(english: bool) -> &'static str {
@@ -458,10 +480,6 @@ pub const fn pkg_mutation_failed(english: bool) -> &'static str {
         "操作失败，请检查权限或网络后重试。",
         "Operation failed; check permissions or network.",
     )
-}
-
-pub const fn pkg_npm_path_label(english: bool) -> &'static str {
-    tr(english, "npm 路径", "npm path")
 }
 
 pub const fn pkg_node_path_label(english: bool) -> &'static str {
@@ -586,14 +604,6 @@ pub const fn pkg_select_all_label(english: bool) -> &'static str {
 
 pub const fn pkg_detail_runtime(english: bool) -> &'static str {
     tr(english, "所属运行时", "Runtime")
-}
-
-pub fn pkg_provider_npm_tab(count: usize) -> String {
-    if count > 0 {
-        format!("npm ({count})")
-    } else {
-        "npm".to_owned()
-    }
 }
 
 pub const fn portable_edition(english: bool) -> &'static str {

@@ -1,6 +1,6 @@
 //! 软件包操作弹窗与详情侧层：安装 / 升级 / 卸载确认弹窗、批量操作确认弹窗与右侧详情 `Sheet`。
 //!
-//! 所有写操作均在此显式展示目标 `npm` 可执行文件路径、影响包列表与命令摘要，
+//! 所有写操作均在此显式展示目标包管理器可执行文件路径、影响包列表与命令摘要，
 //! 只有用户点击确认按钮（或按 Enter 提交安装）后才向后台宿主发出写命令。
 
 use crate::{Workstation, copy, kit};
@@ -34,7 +34,7 @@ pub(super) struct BatchPreviewItem {
 }
 
 impl Workstation {
-    /// 打开全局 npm 软件包安装弹窗（支持多环境路径选择）。
+    /// 打开当前提供者的全局软件包安装弹窗（支持多环境路径选择）。
     pub(super) fn open_install_package_dialog(
         &mut self,
         window: &mut Window,
@@ -43,13 +43,13 @@ impl Workstation {
         if window.has_active_dialog(cx) {
             return;
         }
-        let installations = self.packages.installations.clone();
+        let active = self.packages.active();
+        let installations = active.installations.clone();
         if installations.is_empty() {
             return;
         }
 
-        let default_inst_id = self
-            .packages
+        let default_inst_id = active
             .selected_installation_id
             .clone()
             .filter(|id| {
@@ -66,7 +66,7 @@ impl Workstation {
             })
             .unwrap_or_else(|| installations[0].id.clone());
 
-        self.packages.install_target_id = Some(default_inst_id);
+        self.packages.active_mut().install_target_id = Some(default_inst_id);
         let en = self.prefs.english;
         let input_state = cx.new(|cx| {
             InputState::new(window, cx).placeholder(copy::pkg_install_spec_placeholder(en))
@@ -127,21 +127,23 @@ impl Workstation {
     ) -> impl IntoElement {
         let t = cx.theme();
         let en = self.prefs.english;
-        let installations = &self.packages.installations;
-        let selected_id = self.packages.install_target_id.as_deref();
+        let provider = self.packages.active_provider;
+        let active = self.packages.active();
+        let installations = &active.installations;
+        let selected_id = active.install_target_id.as_deref();
         let selected_inst: Option<&NpmInstallation> = selected_id
             .and_then(|id| installations.iter().find(|i| i.id == id))
             .or_else(|| installations.first());
         let current_spec = input_state.read(cx).value();
         let spec_trimmed = current_spec.trim();
         let can_submit = !spec_trimmed.is_empty()
-            && !self.packages.mutating
+            && !active.mutating
             && selected_inst.is_some_and(|i| i.npm_bin.is_some());
 
         let preview_cmd = if spec_trimmed.is_empty() {
-            "npm install -g <package>".to_owned()
+            provider.install_cmd_preview("<package>")
         } else {
-            format!("npm install -g {spec_trimmed}")
+            provider.install_cmd_preview(spec_trimmed)
         };
 
         let env_buttons = h_flex().gap_2().flex_wrap().children(
@@ -160,7 +162,7 @@ impl Workstation {
                         .small()
                         .label(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.packages.install_target_id = Some(id_clone.clone());
+                            this.packages.active_mut().install_target_id = Some(id_clone.clone());
                             cx.notify();
                         }));
                     if active { btn.primary() } else { btn.outline() }
@@ -184,7 +186,10 @@ impl Workstation {
                                     .font_family(crate::theme::display_font_family(cx))
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(copy::pkg_install_dialog_title(en)),
+                                    .child(copy::pkg_install_dialog_title_for(
+                                        provider.display_name(),
+                                        en,
+                                    )),
                             ),
                     )
                     .child(
@@ -221,7 +226,7 @@ impl Workstation {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.muted_foreground)
-                            .child(copy::pkg_target_env_label(en)),
+                            .child(copy::pkg_target_env_label_for(provider.display_name(), en)),
                     )
                     .child(env_buttons)
                     .when_some(selected_inst, |col, inst| {
@@ -237,7 +242,7 @@ impl Workstation {
                                         .truncate()
                                         .child(format!(
                                             "{}: {}",
-                                            copy::pkg_npm_path_label(en),
+                                            copy::pkg_bin_path_label(provider.display_name(), en),
                                             inst.npm_bin.as_deref().unwrap_or("-")
                                         )),
                                 )
@@ -323,8 +328,9 @@ impl Workstation {
         }
         let view = cx.weak_entity();
         let en = self.prefs.english;
+        let provider = self.packages.active_provider;
         let target_label = latest_ver.as_deref().unwrap_or("latest");
-        let cmd_preview = format!("npm install -g {name}@{target_label}");
+        let cmd_preview = provider.upgrade_cmd_preview(&name, target_label);
         let detail = format!("{name}: {current_ver} → {target_label}");
 
         window.open_dialog(cx, move |dialog, w, cx| {
@@ -386,7 +392,10 @@ impl Workstation {
                                 .text_xs()
                                 .text_color(t.muted_foreground)
                                 .truncate()
-                                .child(format!("{}: {npm_bin}", copy::pkg_npm_path_label(en))),
+                                .child(format!(
+                                    "{}: {npm_bin}",
+                                    copy::pkg_bin_path_label(provider.display_name(), en)
+                                )),
                         )
                         .child(
                             div()
@@ -451,7 +460,8 @@ impl Workstation {
         }
         let view = cx.weak_entity();
         let en = self.prefs.english;
-        let cmd_preview = format!("npm uninstall -g {name}");
+        let provider = self.packages.active_provider;
+        let cmd_preview = provider.uninstall_cmd_preview(&name);
         let headline = format!("{name} ({version})");
 
         window.open_dialog(cx, move |dialog, w, cx| {
@@ -505,7 +515,7 @@ impl Workstation {
                             div()
                                 .text_xs()
                                 .text_color(t.muted_foreground)
-                                .child(copy::pkg_uninstall_warn(en)),
+                                .child(copy::pkg_uninstall_warn_for(provider.display_name(), en)),
                         )
                         .child(
                             div()
@@ -513,7 +523,10 @@ impl Workstation {
                                 .text_xs()
                                 .text_color(t.muted_foreground)
                                 .truncate()
-                                .child(format!("{}: {npm_bin}", copy::pkg_npm_path_label(en))),
+                                .child(format!(
+                                    "{}: {npm_bin}",
+                                    copy::pkg_bin_path_label(provider.display_name(), en)
+                                )),
                         )
                         .child(
                             div()
@@ -574,6 +587,7 @@ impl Workstation {
             return;
         }
         let en = self.prefs.english;
+        let provider = self.packages.active_provider;
         let is_uninstall = matches!(kind, PackageMutationKind::Uninstall);
         let title = if is_uninstall {
             copy::pkg_batch_uninstall_title(en)
@@ -654,6 +668,7 @@ impl Workstation {
                 let payload_items: Vec<PackageBatchMutationItem> = items
                     .iter()
                     .map(|i| PackageBatchMutationItem {
+                        provider: provider.id().to_owned(),
                         installation_id: i.installation_id.clone(),
                         npm_bin: i.npm_bin.clone(),
                         name: i.name.clone(),
@@ -702,10 +717,9 @@ impl Workstation {
                         )
                         .when(is_uninstall, |col| {
                             col.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.muted_foreground)
-                                    .child(copy::pkg_uninstall_warn(en)),
+                                div().text_xs().text_color(t.muted_foreground).child(
+                                    copy::pkg_uninstall_warn_for(provider.display_name(), en),
+                                ),
                             )
                         })
                         .child(list)
@@ -734,13 +748,9 @@ impl Workstation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self
-            .packages
-            .data_rows
-            .iter()
-            .find(|r| r.id == row_id)
-            .cloned()
-        else {
+        let provider = self.packages.active_provider;
+        let active = self.packages.active();
+        let Some(row) = active.data_rows.iter().find(|r| r.id == row_id).cloned() else {
             return;
         };
         let en = self.prefs.english;
@@ -796,13 +806,12 @@ impl Workstation {
                     .collect()
             })
             .unwrap_or_default();
-        let latest_ver = self
-            .packages
+        let latest_ver = active
             .outdated_map
             .get(&(installation_id.clone(), name.clone()))
             .cloned();
-        let outdated_checked = self.packages.outdated_checked_once;
-        let mutating = self.packages.mutating;
+        let outdated_checked = active.outdated_checked_once;
+        let mutating = active.mutating;
         let can_mutate = npm_bin.is_some() && !mutating;
         let can_open_dir = !install_path.is_empty();
         let version_badge = if version.starts_with('v') || version == copy::unknown_value(en) {
@@ -939,7 +948,7 @@ impl Workstation {
                         ))
                         .when_some(npm_bin.clone(), |col, bin| {
                             col.child(detail_section(
-                                copy::pkg_npm_path_label(en),
+                                copy::pkg_bin_path_label(provider.display_name(), en),
                                 detail_path_box(
                                     SharedString::from(format!("sheet-copy-npm-{copy_row_id}")),
                                     bin.clone(),
@@ -1064,7 +1073,7 @@ impl Workstation {
     }
 }
 
-fn detail_section(label: &'static str, content: AnyElement, cx: &App) -> Div {
+fn detail_section(label: impl Into<SharedString>, content: AnyElement, cx: &App) -> Div {
     let t = cx.theme();
     v_flex()
         .gap_1()
@@ -1073,7 +1082,7 @@ fn detail_section(label: &'static str, content: AnyElement, cx: &App) -> Div {
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.muted_foreground)
-                .child(label),
+                .child(label.into()),
         )
         .child(content)
 }

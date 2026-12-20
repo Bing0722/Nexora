@@ -3,10 +3,10 @@
 mod single_instance;
 
 use nexora_core::{
-    CommandContribution, DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, NpmInstallation,
-    PackageMutationKind, PackageMutationRequest, PackageOutdatedEntry, PackageQueryError,
-    PackageQueryExecutor, PackageSnapshot, PluginKind, PluginManifest, PluginRegistry, RuntimeKind,
-    ServiceContribution, ViewContribution,
+    CommandContribution, DEFAULT_PACKAGES_SCOPE, NpmInstallation, PackageMutationKind,
+    PackageMutationRequest, PackageOutdatedEntry, PackageQueryError, PackageQueryExecutor,
+    PackageSnapshot, PluginKind, PluginManifest, PluginRegistry, RuntimeKind, ServiceContribution,
+    ViewContribution,
 };
 use nexora_host::{HostError, PluginHost};
 use nexora_plugin_environment::{EnvironmentManagerPlugin, PLUGIN_ID as ENV_PLUGIN_ID};
@@ -18,6 +18,7 @@ use nexora_plugin_packages::{
 use nexora_plugin_runtime::{PLUGIN_ID as RUNTIME_PLUGIN_ID, RuntimeManagerPlugin};
 use nexora_protocol::{ErrorCode, PROTOCOL_VERSION, UI_SCHEMA_VERSION};
 use nexora_provider_npm::{NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
+use nexora_provider_pnpm::{PLUGIN_ID as PNPM_PLUGIN_ID, PnpmProviderPlugin};
 use nexora_runtime_builtin::BuiltinRuntime;
 use nexora_runtime_process::ProcessRuntime;
 use serde_json::json;
@@ -64,6 +65,11 @@ impl DesktopPackagesExecutor {
                     "provider.npm.install".to_owned(),
                     "provider.npm.uninstall".to_owned(),
                     "provider.npm.upgrade".to_owned(),
+                    "provider.pnpm.list".to_owned(),
+                    "provider.pnpm.outdated".to_owned(),
+                    "provider.pnpm.install".to_owned(),
+                    "provider.pnpm.uninstall".to_owned(),
+                    "provider.pnpm.upgrade".to_owned(),
                 ],
                 views: vec![ViewContribution {
                     id: VIEW_PACKAGES.to_owned(),
@@ -143,6 +149,48 @@ impl DesktopPackagesExecutor {
 
         registry
             .register(PluginManifest {
+                id: PNPM_PLUGIN_ID.to_owned(),
+                name: "pnpm Provider".to_owned(),
+                version: "0.1.0".to_owned(),
+                kind: PluginKind::Provider,
+                protocol: PROTOCOL_VERSION,
+                ui_schema: UI_SCHEMA_VERSION,
+                runtime: RuntimeKind::Builtin,
+                activation_events: vec!["onService:provider.pnpm.list".to_owned()],
+                allowed_services: vec![
+                    "env.path.resolve".to_owned(),
+                    "runtime.node.list".to_owned(),
+                ],
+                views: Vec::new(),
+                commands: Vec::new(),
+                services: vec![
+                    ServiceContribution {
+                        id: "provider.pnpm.list".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.pnpm.outdated".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.pnpm.install".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.pnpm.uninstall".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.pnpm.upgrade".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                ],
+            })
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        builtin.register_handler(PNPM_PLUGIN_ID, Arc::new(PnpmProviderPlugin::system()));
+
+        registry
+            .register(PluginManifest {
                 id: ENV_PLUGIN_ID.to_owned(),
                 name: "Environment Manager".to_owned(),
                 version: "0.1.0".to_owned(),
@@ -199,15 +247,18 @@ impl DesktopPackagesExecutor {
 impl PackageQueryExecutor for DesktopPackagesExecutor {
     fn query_packages(
         &self,
+        provider: &str,
         generation: u64,
         timeout: Duration,
     ) -> Result<PackageSnapshot, PackageQueryError> {
         let out = self
             .handle
-            .block_on(
-                self.host
-                    .invoke_service(SERVICE_PACKAGES_LIST, "^1.0", json!({}), timeout),
-            )
+            .block_on(self.host.invoke_service(
+                SERVICE_PACKAGES_LIST,
+                "^1.0",
+                json!({ "provider": provider }),
+                timeout,
+            ))
             .map_err(map_host_error)?;
 
         let rows = out
@@ -237,7 +288,7 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
             .as_millis() as u64;
 
         Ok(PackageSnapshot {
-            source: DEFAULT_PACKAGES_SOURCE.to_owned(),
+            source: provider.to_owned(),
             scope: DEFAULT_PACKAGES_SCOPE.to_owned(),
             generation,
             collected_at_ms,
@@ -249,12 +300,15 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
 
     fn check_outdated(
         &self,
+        provider: &str,
         installation_id: Option<&str>,
         timeout: Duration,
     ) -> Result<(Vec<PackageOutdatedEntry>, Vec<String>), PackageQueryError> {
         let input = match installation_id {
-            Some(id) if !id.is_empty() => json!({ "installation_id": id }),
-            _ => json!({}),
+            Some(id) if !id.is_empty() => {
+                json!({ "provider": provider, "installation_id": id })
+            }
+            _ => json!({ "provider": provider }),
         };
         let out = self
             .handle
@@ -291,7 +345,9 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
             PackageMutationKind::Install => (
                 SERVICE_PACKAGES_INSTALL,
                 json!({
+                    "provider": request.provider,
                     "npm_bin": request.npm_bin,
+                    "pnpm_bin": request.npm_bin,
                     "spec": request.target,
                     "confirmed": true
                 }),
@@ -299,7 +355,9 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
             PackageMutationKind::Uninstall => (
                 SERVICE_PACKAGES_UNINSTALL,
                 json!({
+                    "provider": request.provider,
                     "npm_bin": request.npm_bin,
+                    "pnpm_bin": request.npm_bin,
                     "name": request.target,
                     "confirmed": true
                 }),
@@ -307,7 +365,9 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
             PackageMutationKind::Upgrade => (
                 SERVICE_PACKAGES_UPGRADE,
                 json!({
+                    "provider": request.provider,
                     "npm_bin": request.npm_bin,
+                    "pnpm_bin": request.npm_bin,
                     "name": request.target,
                     "target_version": request.target_version,
                     "confirmed": true
