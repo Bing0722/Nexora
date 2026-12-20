@@ -4,7 +4,7 @@
 //! 事务内绝不等待网络、插件或界面输入。
 
 use crate::local;
-use nexora_core::{PackageSnapshot, SnapshotStorageError};
+use nexora_core::{NpmInstallation, PackageSnapshot, SnapshotStorageError};
 use rusqlite::{
     Connection, ErrorCode as SqliteErrorCode, OpenFlags, TransactionBehavior, backup::Backup,
     params,
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// 当前程序支持的 `./state.db` 最高结构版本。
-pub const STATE_DB_SCHEMA_VERSION: u32 = 1;
+pub const STATE_DB_SCHEMA_VERSION: u32 = 2;
 
 const MAX_RETAINED_GENERATIONS: i64 = 5;
 const BUSY_TIMEOUT_MS: u32 = 3000;
@@ -53,10 +53,16 @@ CREATE TABLE package_rows (
 );
 "#;
 
-const BUILTIN_MIGRATIONS: &[(u32, MigrationFn)] = &[(1, migrate_to_v1)];
+const BUILTIN_MIGRATIONS: &[(u32, MigrationFn)] = &[(1, migrate_to_v1), (2, migrate_to_v2)];
 
 fn migrate_to_v1(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(MIGRATION_V1_SQL)
+}
+
+fn migrate_to_v2(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE snapshots ADD COLUMN installations_json TEXT NOT NULL DEFAULT '[]';",
+    )
 }
 
 /// 持有便携目录 `./state.db` 连接的惰性 SQLite 存储状态。
@@ -125,25 +131,39 @@ impl StateDb {
             .as_ref()
             .ok_or_else(|| SnapshotStorageError::Io("数据库连接未初始化".to_owned()))?;
 
-        let header: Option<(i64, i64, i64, String)> = conn
+        let header: Option<(i64, i64, i64, String, String)> = conn
             .query_row(
-                "SELECT s.id, s.generation, s.collected_at_ms, s.warnings_json
+                "SELECT s.id, s.generation, s.collected_at_ms, s.warnings_json, s.installations_json
                  FROM active_snapshots a
                  JOIN snapshots s ON s.id = a.snapshot_id
                  WHERE a.source = ?1 AND a.scope = ?2",
                 params![source, scope],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()
             .map_err(map_sqlite_err)?;
 
-        let Some((snapshot_id, generation, collected_at_ms, warnings_json)) = header else {
+        let Some((snapshot_id, generation, collected_at_ms, warnings_json, installations_json)) =
+            header
+        else {
             return Ok(None);
         };
 
         let warnings: Vec<String> = serde_json::from_str(&warnings_json).map_err(|err| {
             SnapshotStorageError::Corrupted(format!("warnings_json 解析失败：{err}"))
         })?;
+        let installations: Vec<NpmInstallation> = serde_json::from_str(&installations_json)
+            .map_err(|err| {
+                SnapshotStorageError::Corrupted(format!("installations_json 解析失败：{err}"))
+            })?;
 
         let mut stmt = conn
             .prepare(
@@ -172,6 +192,7 @@ impl StateDb {
             generation: generation.max(0) as u64,
             collected_at_ms: collected_at_ms.max(0) as u64,
             rows,
+            installations,
             warnings,
         }))
     }
@@ -189,6 +210,8 @@ impl StateDb {
             .ok_or_else(|| SnapshotStorageError::Io("数据库连接未初始化".to_owned()))?;
 
         let warnings_json = serde_json::to_string(&snapshot.warnings)
+            .map_err(|err| SnapshotStorageError::Validation(err.to_string()))?;
+        let installations_json = serde_json::to_string(&snapshot.installations)
             .map_err(|err| SnapshotStorageError::Validation(err.to_string()))?;
 
         let tx = conn
@@ -210,14 +233,15 @@ impl StateDb {
             .max(snapshot.generation.max(1));
 
         tx.execute(
-            "INSERT INTO snapshots (source, scope, generation, collected_at_ms, warnings_json)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO snapshots (source, scope, generation, collected_at_ms, warnings_json, installations_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 snapshot.source,
                 snapshot.scope,
                 next_gen as i64,
                 snapshot.collected_at_ms as i64,
-                warnings_json
+                warnings_json,
+                installations_json
             ],
         )
         .map_err(map_sqlite_err)?;
@@ -572,6 +596,19 @@ mod tests {
                 }),
             ],
             warnings: vec!["orphan_npm_prefix".to_owned()],
+            installations: vec![NpmInstallation {
+                id: "node:20.19.0:node-v20".to_owned(),
+                label: "Node 20.19.0".to_owned(),
+                node_version: Some("20.19.0".to_owned()),
+                node_bin: Some("C:/node-v20/node.exe".to_owned()),
+                npm_bin: Some("C:/node-v20/npm.cmd".to_owned()),
+                prefix: "C:/node-v20".to_owned(),
+                global_node_modules: "C:/node-v20/node_modules".to_owned(),
+                path_index: Some(0),
+                active: true,
+                source: "path".to_owned(),
+                package_count: 2,
+            }],
         }
     }
 
@@ -599,6 +636,8 @@ mod tests {
         assert_eq!(loaded.generation, 1);
         assert_eq!(loaded.rows.len(), 2);
         assert_eq!(loaded.rows[0]["version"], "5.8.2");
+        assert_eq!(loaded.installations.len(), 1);
+        assert_eq!(loaded.installations[0].id, "node:20.19.0:node-v20");
         assert_eq!(loaded.warnings, vec!["orphan_npm_prefix"]);
         reopened.close();
     }
@@ -654,13 +693,18 @@ mod tests {
         db.save_snapshot(&sample_snapshot(1, "5.8.2")).unwrap();
         db.close();
 
-        fn failing_v2(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
-            tx.execute_batch("CREATE TABLE temp_v2(id INTEGER);")?;
+        fn failing_v3(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+            tx.execute_batch("CREATE TABLE temp_v3(id INTEGER);")?;
             Err(rusqlite::Error::InvalidQuery)
         }
 
-        let err = open_and_migrate_to(&root.0, true, 2, &[(1, migrate_to_v1), (2, failing_v2)])
-            .expect_err("失败迁移必须回滚并返回错误");
+        let err = open_and_migrate_to(
+            &root.0,
+            true,
+            3,
+            &[(1, migrate_to_v1), (2, migrate_to_v2), (3, failing_v3)],
+        )
+        .expect_err("失败迁移必须回滚并返回错误");
         let SnapshotStorageError::MigrationFailed {
             from,
             to,
@@ -670,21 +714,21 @@ mod tests {
         else {
             panic!("预期 MigrationFailed，实际：{err:?}");
         };
-        assert_eq!(from, 1);
-        assert_eq!(to, 2);
+        assert_eq!(from, 2);
+        assert_eq!(to, 3);
         let backup_rel = backup_path.expect("迁移前必须生成备份文件");
         let backup_full = root.0.join(&backup_rel);
         assert!(backup_full.is_file(), "备份文件应存在");
 
-        // 原库版本必须保持为 1 且 temp_v2 已回滚，备份库也应完整包含 v1 快照数据。
+        // 原库版本必须保持为 2 且 temp_v3 已回滚，备份库也应完整包含 v2 快照数据。
         let conn = Connection::open(root.0.join("state.db")).unwrap();
         let ver: u32 = conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(ver, 1);
+        assert_eq!(ver, 2);
         let temp_count: i64 = conn
             .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'temp_v2'",
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'temp_v3'",
                 [],
                 |row| row.get(0),
             )
@@ -696,6 +740,50 @@ mod tests {
             .query_row("SELECT count(*) FROM package_rows", [], |row| row.get(0))
             .unwrap();
         assert_eq!(row_count, 2);
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2_with_backup_and_preserves_rows() {
+        let root = TempRoot::new("v1-to-v2");
+        {
+            let conn = Connection::open(root.0.join("state.db")).unwrap();
+            conn.execute_batch(MIGRATION_V1_SQL).unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (source, scope, generation, collected_at_ms, warnings_json)
+                 VALUES ('npm', 'global', 1, 1700000000000, '[]')",
+                [],
+            )
+            .unwrap();
+            let sid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO package_rows (snapshot_id, row_id, row_order, payload_json)
+                 VALUES (?1, 'npm:global:typescript', 0, '{\"id\":\"npm:global:typescript\",\"name\":\"typescript\",\"version\":\"5.8.2\"}')",
+                params![sid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO active_snapshots (source, scope, snapshot_id) VALUES ('npm', 'global', ?1)",
+                params![sid],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1_u32).unwrap();
+        }
+
+        let mut db = StateDb::new(root.0.clone());
+        let loaded = db
+            .load_active_snapshot("npm", "global")
+            .unwrap()
+            .expect("v1 数据迁移到 v2 后应完整保留");
+        assert_eq!(loaded.generation, 1);
+        assert_eq!(loaded.rows.len(), 1);
+        assert_eq!(loaded.rows[0]["name"], "typescript");
+        assert!(loaded.installations.is_empty());
+        db.close();
+
+        assert!(
+            root.0.join("backups").is_dir(),
+            "v1->v2 迁移应生成 backups 目录"
+        );
     }
 
     #[test]
@@ -713,6 +801,7 @@ mod tests {
                 json!({ "id": "dup", "name": "a" }),
                 json!({ "id": "dup", "name": "b" }),
             ],
+            installations: Vec::new(),
             warnings: Vec::new(),
         };
         let err = db.save_snapshot(&bad).expect_err("重复行 ID 必须拒绝");

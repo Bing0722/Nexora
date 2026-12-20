@@ -1,7 +1,8 @@
-//! Nexora npm 全局包只读采集 Provider（`nexora.provider-npm`）。
+//! Nexora npm 全局包管理 Provider（`nexora.provider-npm`）。
 //!
-//! 仅通过宿主路由调用 `runtime.node.list` 与 `env.path.resolve`，
-//! 绝不直接链接其他插件、修改系统环境或执行 shell 命令。
+//! - 只读能力：`provider.npm.list`（含多路径 `installations` 列表）、`provider.npm.outdated`。
+//! - 写操作：`provider.npm.install`、`provider.npm.uninstall`、`provider.npm.upgrade`
+//!   均强制要求 `confirmed: true`、严格校验包名与版本规范、直接调用可执行文件（禁止拼接 shell）。
 
 use nexora_sdk::nexora_protocol::{
     ErrorCode, PROTOCOL_VERSION, RpcError, ServiceDescriptor, ServiceInvokeParams,
@@ -13,24 +14,321 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// 插件稳定标识。
 pub const PLUGIN_ID: &str = "nexora.provider-npm";
 /// npm 全局包枚举服务标识。
 pub const SERVICE_PROVIDER_NPM_LIST: &str = "provider.npm.list";
+/// npm 全局包可升级版本检查服务标识。
+pub const SERVICE_PROVIDER_NPM_OUTDATED: &str = "provider.npm.outdated";
+/// npm 全局包安装服务标识（需显式确认）。
+pub const SERVICE_PROVIDER_NPM_INSTALL: &str = "provider.npm.install";
+/// npm 全局包卸载服务标识（需显式确认）。
+pub const SERVICE_PROVIDER_NPM_UNINSTALL: &str = "provider.npm.uninstall";
+/// npm 全局包升级服务标识（需显式确认）。
+pub const SERVICE_PROVIDER_NPM_UPGRADE: &str = "provider.npm.upgrade";
 
 const MAX_PACKAGE_JSON_BYTES: u64 = 256 * 1024;
+const MAX_CMD_OUTPUT_BYTES: u64 = 512 * 1024;
+const MAX_PACKAGE_NAME_LEN: usize = 214;
+const ROOT_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const OUTDATED_TIMEOUT: Duration = Duration::from_secs(20);
+const MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// 只读 npm 全局包 Provider。
+/// npm 命令执行器契约（便于无副作用测试替换）。
+pub trait NpmCommandRunner: Send + Sync + 'static {
+    /// 查询指定 `npm` 对应的真实全局 `node_modules` 根目录（如 Windows MSI 指向 `%APPDATA%\npm\node_modules`）。
+    fn global_root(&self, npm_bin: &Path, node_dir: Option<&Path>) -> Option<PathBuf>;
+
+    /// 执行 `npm outdated -g --json`，返回解析后的 JSON 对象。
+    fn outdated_json(
+        &self,
+        npm_bin: &Path,
+        node_dir: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<Value, String>;
+
+    /// 执行受确认的 npm 全局写操作（`install` / `uninstall` / `upgrade`）。
+    fn run_mutation(
+        &self,
+        npm_bin: &Path,
+        node_dir: Option<&Path>,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<String, String>;
+}
+
+/// 空执行器（默认用于纯文件系统测试，避免触发任何真实 `npm` 子进程）。
 #[derive(Clone, Copy, Debug, Default)]
-pub struct NpmProviderPlugin;
+pub struct NoopNpmRunner;
+
+impl NpmCommandRunner for NoopNpmRunner {
+    fn global_root(&self, _npm_bin: &Path, _node_dir: Option<&Path>) -> Option<PathBuf> {
+        None
+    }
+
+    fn outdated_json(
+        &self,
+        _npm_bin: &Path,
+        _node_dir: Option<&Path>,
+        _timeout: Duration,
+    ) -> Result<Value, String> {
+        Err("当前模式未启用实时 npm 命令执行器".to_owned())
+    }
+
+    fn run_mutation(
+        &self,
+        _npm_bin: &Path,
+        _node_dir: Option<&Path>,
+        _args: &[String],
+        _timeout: Duration,
+    ) -> Result<String, String> {
+        Err("当前模式未启用实时 npm 命令执行器".to_owned())
+    }
+}
+
+/// 直接调用系统 `node`/`npm` 的执行器（不经 shell 拼接、Windows 隐藏控制台窗口）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemNpmRunner;
+
+impl SystemNpmRunner {
+    fn build_command(npm_bin: &Path, node_dir: Option<&Path>, args: &[String]) -> Command {
+        // Windows 下优先以同级 node.exe 直接运行 npm-cli.js，避开 .cmd 包装器的引号与 shell 风险。
+        let sibling_dir = node_dir.or_else(|| npm_bin.parent());
+        let mut cmd = if let Some(dir) = sibling_dir
+            && let Some((node_exe, npm_cli)) = locate_direct_npm_cli(dir)
+        {
+            let mut c = Command::new(node_exe);
+            c.arg(npm_cli);
+            c
+        } else {
+            Command::new(npm_bin)
+        };
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // 将目标 Node 目录置于子进程 PATH 最前，确保生命周期脚本绑定到对应运行时。
+        if let Some(dir) = sibling_dir {
+            let mut paths = vec![dir.to_path_buf()];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
+
+    fn execute(
+        npm_bin: &Path,
+        node_dir: Option<&Path>,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<(Option<i32>, String, String), String> {
+        let mut cmd = Self::build_command(npm_bin, node_dir, args);
+        let mut child = cmd.spawn().map_err(|err| format!("无法启动 npm：{err}"))?;
+
+        let stdout_handle = child.stdout.take().map(|pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(
+                            "npm 命令执行超时，请手动确认实际状态（禁止自动重试）".to_owned()
+                        );
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("等待 npm 退出失败：{err}"));
+                }
+            }
+        };
+
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        Ok((status.code(), stdout, stderr))
+    }
+}
+
+fn locate_direct_npm_cli(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    #[cfg(windows)]
+    let node_names = ["node.exe", "node"];
+    #[cfg(not(windows))]
+    let node_names = ["node"];
+
+    let node_exe = node_names
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|path| fs::metadata(path).is_ok_and(|meta| meta.is_file()))?;
+
+    let direct_cli = dir
+        .join("node_modules")
+        .join("npm")
+        .join("bin")
+        .join("npm-cli.js");
+    if fs::metadata(&direct_cli).is_ok_and(|meta| meta.is_file()) {
+        return Some((node_exe, direct_cli));
+    }
+    if let Some(parent) = dir.parent() {
+        let unix_cli = parent
+            .join("lib")
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npm-cli.js");
+        if fs::metadata(&unix_cli).is_ok_and(|meta| meta.is_file()) {
+            return Some((node_exe, unix_cli));
+        }
+    }
+    None
+}
+
+impl NpmCommandRunner for SystemNpmRunner {
+    fn global_root(&self, npm_bin: &Path, node_dir: Option<&Path>) -> Option<PathBuf> {
+        let args = vec!["root".to_owned(), "-g".to_owned()];
+        let (code, stdout, _) = Self::execute(npm_bin, node_dir, &args, ROOT_PROBE_TIMEOUT).ok()?;
+        if code != Some(0) {
+            return None;
+        }
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        is_real_dir(&path).then_some(path)
+    }
+
+    fn outdated_json(
+        &self,
+        npm_bin: &Path,
+        node_dir: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let args = vec!["outdated".to_owned(), "-g".to_owned(), "--json".to_owned()];
+        let (code, stdout, stderr) = Self::execute(npm_bin, node_dir, &args, timeout)?;
+        // npm outdated 在存在可升级包时按约定返回退出码 1。
+        if !matches!(code, Some(0) | Some(1)) {
+            return Err(summarize_command_error(&stderr, &stdout, code));
+        }
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_str::<Value>(trimmed)
+            .map_err(|err| format!("解析 npm outdated 输出失败：{err}"))
+    }
+
+    fn run_mutation(
+        &self,
+        npm_bin: &Path,
+        node_dir: Option<&Path>,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let (code, stdout, stderr) = Self::execute(npm_bin, node_dir, args, timeout)?;
+        if code == Some(0) {
+            let line = stdout
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("completed")
+                .trim();
+            Ok(line.chars().take(200).collect())
+        } else {
+            Err(summarize_command_error(&stderr, &stdout, code))
+        }
+    }
+}
+
+fn summarize_command_error(stderr: &str, stdout: &str, code: Option<i32>) -> String {
+    let pick = |text: &str| {
+        text.lines()
+            .map(str::trim)
+            .find(|line| line.contains("ERR!") || !line.is_empty())
+            .map(|line| line.chars().take(240).collect::<String>())
+    };
+    pick(stderr)
+        .or_else(|| pick(stdout))
+        .unwrap_or_else(|| format!("npm 退出码 {:?}", code))
+}
+
+/// npm 全局包管理 Provider。
+#[derive(Clone)]
+pub struct NpmProviderPlugin {
+    runner: Arc<dyn NpmCommandRunner>,
+}
+
+impl Default for NpmProviderPlugin {
+    fn default() -> Self {
+        Self {
+            runner: Arc::new(NoopNpmRunner),
+        }
+    }
+}
+
+impl NpmProviderPlugin {
+    /// 创建启用真实 [`SystemNpmRunner`] 的 npm Provider。
+    pub fn system() -> Self {
+        Self {
+            runner: Arc::new(SystemNpmRunner),
+        }
+    }
+
+    /// 创建使用自定义 [`NpmCommandRunner`] 的 npm Provider（供测试替换）。
+    pub fn with_runner(runner: Arc<dyn NpmCommandRunner>) -> Self {
+        Self { runner }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct RuntimeRef {
     id: String,
     version: Option<String>,
+    root: Option<String>,
+    node_bin: Option<String>,
+    npm_bin: Option<String>,
     path_index: Option<u64>,
     active: bool,
+    source: String,
 }
 
 #[derive(Clone, Debug)]
@@ -39,12 +337,15 @@ struct CandidateRoot {
     path: PathBuf,
     path_index: Option<u64>,
     active: bool,
+    npm_bin: Option<String>,
+    source: String,
 }
 
 #[derive(Clone, Debug)]
 struct ScannedPackage {
     name: String,
     version: Option<String>,
+    install_path: String,
 }
 
 #[derive(Clone, Debug)]
@@ -62,14 +363,39 @@ impl PluginHandler for NpmProviderPlugin {
             protocol: PROTOCOL_VERSION,
             ui_schema: UI_SCHEMA_VERSION,
             capabilities: vec!["service.invoke".to_owned()],
-            services: vec![ServiceDescriptor {
-                id: SERVICE_PROVIDER_NPM_LIST.to_owned(),
-                version: "1.0.0".to_owned(),
-                permissions: vec![
-                    "runtime.node.list".to_owned(),
-                    "env.path.resolve".to_owned(),
-                ],
-            }],
+            services: vec![
+                ServiceDescriptor {
+                    id: SERVICE_PROVIDER_NPM_LIST.to_owned(),
+                    version: "1.0.0".to_owned(),
+                    permissions: vec![
+                        "runtime.node.list".to_owned(),
+                        "env.path.resolve".to_owned(),
+                    ],
+                },
+                ServiceDescriptor {
+                    id: SERVICE_PROVIDER_NPM_OUTDATED.to_owned(),
+                    version: "1.0.0".to_owned(),
+                    permissions: vec![
+                        "runtime.node.list".to_owned(),
+                        "env.path.resolve".to_owned(),
+                    ],
+                },
+                ServiceDescriptor {
+                    id: SERVICE_PROVIDER_NPM_INSTALL.to_owned(),
+                    version: "1.0.0".to_owned(),
+                    permissions: Vec::new(),
+                },
+                ServiceDescriptor {
+                    id: SERVICE_PROVIDER_NPM_UNINSTALL.to_owned(),
+                    version: "1.0.0".to_owned(),
+                    permissions: Vec::new(),
+                },
+                ServiceDescriptor {
+                    id: SERVICE_PROVIDER_NPM_UPGRADE.to_owned(),
+                    version: "1.0.0".to_owned(),
+                    permissions: Vec::new(),
+                },
+            ],
         }
     }
 
@@ -78,10 +404,26 @@ impl PluginHandler for NpmProviderPlugin {
         ctx: &PluginContext,
         params: ServiceInvokeParams,
     ) -> Result<Value, RpcError> {
-        if params.service != SERVICE_PROVIDER_NPM_LIST {
-            return Err(RpcError::service_unavailable(params.service));
+        match params.service.as_str() {
+            SERVICE_PROVIDER_NPM_LIST => self.handle_list(ctx),
+            SERVICE_PROVIDER_NPM_OUTDATED => self.handle_outdated(ctx, &params.input),
+            SERVICE_PROVIDER_NPM_INSTALL => self.handle_install(&params.input),
+            SERVICE_PROVIDER_NPM_UNINSTALL => self.handle_uninstall(&params.input),
+            SERVICE_PROVIDER_NPM_UPGRADE => self.handle_upgrade(&params.input),
+            _ => Err(RpcError::service_unavailable(params.service)),
         }
+    }
+}
 
+struct DiscoveredRoots {
+    roots_by_key: HashMap<String, CandidateRoot>,
+    runtimes_by_root: HashMap<String, Vec<RuntimeRef>>,
+    warnings: Vec<String>,
+    runtime_service_available: bool,
+}
+
+impl NpmProviderPlugin {
+    fn discover_roots(&self, ctx: &PluginContext) -> Result<DiscoveredRoots, RpcError> {
         let mut warnings = Vec::new();
         let mut seen_warnings = HashSet::new();
         let mut push_warning = |code: &str| {
@@ -95,7 +437,6 @@ impl PluginHandler for NpmProviderPlugin {
         let mut runtimes_by_root: HashMap<String, Vec<RuntimeRef>> = HashMap::new();
         let mut roots_by_key: HashMap<String, CandidateRoot> = HashMap::new();
 
-        // 1. 查询运行时服务以建立精确的 global_node_modules -> runtime 映射。
         match ctx.invoke_service("runtime.node.list", "^1.0", json!({})) {
             Ok(val) => {
                 runtime_service_available = true;
@@ -112,15 +453,17 @@ impl PluginHandler for NpmProviderPlugin {
                         let Some(id) = rt.get("id").and_then(Value::as_str) else {
                             continue;
                         };
-                        let Some(nm_raw) = rt.get("global_node_modules").and_then(Value::as_str)
-                        else {
-                            continue;
-                        };
-                        if nm_raw.trim().is_empty() {
-                            continue;
-                        }
-                        let nm_path = PathBuf::from(nm_raw);
-                        let key = normalize_path_key(&nm_path);
+                        let node_root = rt.get("root").and_then(Value::as_str).map(str::to_owned);
+                        let node_bin = rt
+                            .get("node_bin")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let npm_bin = rt.get("npm_bin").and_then(Value::as_str).map(str::to_owned);
+                        let source = rt
+                            .get("source")
+                            .and_then(Value::as_str)
+                            .unwrap_or("path")
+                            .to_owned();
                         let path_index = rt.get("path_index").and_then(Value::as_u64);
                         let active = rt.get("active").and_then(Value::as_bool).unwrap_or(false);
                         let version = rt
@@ -129,13 +472,47 @@ impl PluginHandler for NpmProviderPlugin {
                             .filter(|s| !s.trim().is_empty())
                             .map(str::to_owned);
 
-                        upsert_root(&mut roots_by_key, key.clone(), nm_path, path_index, active);
-                        runtimes_by_root.entry(key).or_default().push(RuntimeRef {
-                            id: id.to_owned(),
-                            version,
-                            path_index,
-                            active,
-                        });
+                        // 优先询问 `npm root -g` 以精确识别 Windows MSI 分离式前缀（如 %APPDATA%\npm\node_modules）。
+                        let mut nm_paths = Vec::new();
+                        if let Some(ref npm_raw) = npm_bin {
+                            let node_dir = node_root.as_deref().map(Path::new);
+                            if let Some(global_nm) =
+                                self.runner.global_root(Path::new(npm_raw), node_dir)
+                            {
+                                nm_paths.push(global_nm);
+                            }
+                        }
+                        if nm_paths.is_empty()
+                            && let Some(nm_raw) = rt
+                                .get("global_node_modules")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        {
+                            nm_paths.push(PathBuf::from(nm_raw));
+                        }
+
+                        for nm_path in nm_paths {
+                            let key = normalize_path_key(&nm_path);
+                            upsert_root(
+                                &mut roots_by_key,
+                                key.clone(),
+                                nm_path,
+                                path_index,
+                                active,
+                                npm_bin.clone(),
+                                source.clone(),
+                            );
+                            runtimes_by_root.entry(key).or_default().push(RuntimeRef {
+                                id: id.to_owned(),
+                                version: version.clone(),
+                                root: node_root.clone(),
+                                node_bin: node_bin.clone(),
+                                npm_bin: npm_bin.clone(),
+                                path_index,
+                                active,
+                                source: source.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -145,30 +522,38 @@ impl PluginHandler for NpmProviderPlugin {
             Err(err) => return Err(err),
         }
 
-        // 2. 查询环境服务以发现可能脱离 Node.js 运行时的孤儿 npm 前缀。
         let mut env_service_available = false;
         match ctx.invoke_service("env.path.resolve", "^1.0", json!({ "names": ["npm"] })) {
             Ok(val) => {
                 env_service_available = true;
                 if let Some(entries) = val.get("entries").and_then(Value::as_array) {
                     for entry in entries {
-                        let name = entry.get("name").and_then(Value::as_str);
-                        if name != Some("npm") {
+                        if entry.get("name").and_then(Value::as_str) != Some("npm") {
                             continue;
                         }
                         let Some(dir_raw) = entry.get("dir").and_then(Value::as_str) else {
                             continue;
                         };
-                        let Some(nm_path) = resolve_global_node_modules(Path::new(dir_raw)) else {
-                            continue;
-                        };
-                        let key = normalize_path_key(&nm_path);
+                        let npm_path = entry.get("path").and_then(Value::as_str).map(str::to_owned);
                         let path_index = entry.get("path_index").and_then(Value::as_u64);
                         let active = entry
                             .get("active")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        upsert_root(&mut roots_by_key, key, nm_path, path_index, active);
+
+                        let Some(nm_path) = resolve_global_node_modules(Path::new(dir_raw)) else {
+                            continue;
+                        };
+                        let key = normalize_path_key(&nm_path);
+                        upsert_root(
+                            &mut roots_by_key,
+                            key,
+                            nm_path,
+                            path_index,
+                            active,
+                            npm_path,
+                            "path".to_owned(),
+                        );
                     }
                 }
             }
@@ -178,12 +563,33 @@ impl PluginHandler for NpmProviderPlugin {
             Err(err) => return Err(err),
         }
 
-        // 若两个上游数据源都不可达（含 runtime 因 env 不可用而退化为空），禁止返回伪空列表。
         let runtime_effectively_unavailable =
             !runtime_service_available || (runtime_env_unavailable && runtimes_by_root.is_empty());
         if runtime_effectively_unavailable && !env_service_available {
             return Err(RpcError::service_unavailable(SERVICE_PROVIDER_NPM_LIST));
         }
+
+        Ok(DiscoveredRoots {
+            roots_by_key,
+            runtimes_by_root,
+            warnings,
+            runtime_service_available,
+        })
+    }
+
+    fn handle_list(&self, ctx: &PluginContext) -> Result<Value, RpcError> {
+        let DiscoveredRoots {
+            roots_by_key,
+            runtimes_by_root,
+            mut warnings,
+            runtime_service_available,
+        } = self.discover_roots(ctx)?;
+        let mut seen_warnings: HashSet<String> = warnings.iter().cloned().collect();
+        let mut push_warning = |code: &str| {
+            if seen_warnings.insert(code.to_owned()) {
+                warnings.push(code.to_owned());
+            }
+        };
 
         let mut roots: Vec<CandidateRoot> = roots_by_key.into_values().collect();
         roots.sort_by(|a, b| {
@@ -195,13 +601,24 @@ impl PluginHandler for NpmProviderPlugin {
 
         let mut used_ids = HashSet::new();
         let mut collected = Vec::new();
+        let mut installations = Vec::new();
+
         for (root_idx, root) in roots.into_iter().enumerate() {
             if ctx.is_cancelled() {
                 return Err(RpcError::cancelled(None));
             }
             let matched = runtimes_by_root.get(&root.key);
-            let (runtime_label, runtime_id, attribution, eff_path_index, eff_active) = match matched
-            {
+            let (
+                runtime_label,
+                runtime_id,
+                node_version,
+                node_bin,
+                eff_npm_bin,
+                attribution,
+                eff_path_index,
+                eff_active,
+                eff_source,
+            ) = match matched {
                 Some(list) if list.len() == 1 => {
                     let rt = &list[0];
                     let label = match rt.version.as_deref() {
@@ -211,9 +628,13 @@ impl PluginHandler for NpmProviderPlugin {
                     (
                         Value::String(label),
                         Value::String(rt.id.clone()),
+                        rt.version.clone(),
+                        rt.node_bin.clone(),
+                        rt.npm_bin.clone().or_else(|| root.npm_bin.clone()),
                         "matched",
                         rt.path_index.or(root.path_index),
                         rt.active || root.active,
+                        rt.source.clone(),
                     )
                 }
                 Some(list) if list.len() > 1 => {
@@ -221,9 +642,13 @@ impl PluginHandler for NpmProviderPlugin {
                     (
                         Value::Null,
                         Value::Null,
+                        None,
+                        None,
+                        root.npm_bin.clone(),
                         "unknown",
                         root.path_index,
                         root.active,
+                        root.source.clone(),
                     )
                 }
                 _ => {
@@ -233,9 +658,13 @@ impl PluginHandler for NpmProviderPlugin {
                     (
                         Value::Null,
                         Value::Null,
+                        None,
+                        None,
+                        root.npm_bin.clone(),
                         "unknown",
                         root.path_index,
                         root.active,
+                        root.source.clone(),
                     )
                 }
             };
@@ -249,6 +678,37 @@ impl PluginHandler for NpmProviderPlugin {
             if had_skipped_meta {
                 push_warning("package_metadata_skipped");
             }
+
+            let prefix = root
+                .path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root.path.to_string_lossy().into_owned());
+            let global_nm_str = root.path.to_string_lossy().into_owned();
+            let display_label = match node_version.as_deref() {
+                Some(ver) => format!("Node {ver}"),
+                None => {
+                    if eff_active {
+                        "npm (当前 PATH)".to_owned()
+                    } else {
+                        "npm (独立前缀)".to_owned()
+                    }
+                }
+            };
+
+            installations.push(json!({
+                "id": scope_key,
+                "label": display_label,
+                "node_version": node_version,
+                "node_bin": node_bin,
+                "npm_bin": eff_npm_bin,
+                "prefix": prefix,
+                "global_node_modules": global_nm_str,
+                "path_index": eff_path_index,
+                "active": eff_active,
+                "source": eff_source,
+                "package_count": packages.len()
+            }));
 
             for pkg in packages {
                 let id = make_unique_row_id(&scope_key, &pkg.name, root_idx, &mut used_ids);
@@ -264,6 +724,9 @@ impl PluginHandler for NpmProviderPlugin {
                     "source": "npm",
                     "runtime": runtime_label.clone(),
                     "runtime_id": runtime_id.clone(),
+                    "installation_id": scope_key.clone(),
+                    "npm_bin": eff_npm_bin.clone(),
+                    "install_path": pkg.install_path,
                     "attribution": attribution,
                     "path_index": eff_path_index,
                     "active": eff_active
@@ -292,10 +755,332 @@ impl PluginHandler for NpmProviderPlugin {
         let rows: Vec<Value> = collected.into_iter().map(|item| item.value).collect();
         Ok(json!({
             "rows": rows,
+            "installations": installations,
             "warnings": warnings,
             "next_cursor": null
         }))
     }
+
+    fn handle_outdated(&self, ctx: &PluginContext, input: &Value) -> Result<Value, RpcError> {
+        let filter_id = input
+            .get("installation_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+
+        let DiscoveredRoots {
+            roots_by_key,
+            runtimes_by_root,
+            mut warnings,
+            ..
+        } = self.discover_roots(ctx)?;
+        let mut updates = Vec::new();
+        let mut checked_npm = HashSet::new();
+
+        let mut roots: Vec<CandidateRoot> = roots_by_key.into_values().collect();
+        roots.sort_by(|a, b| {
+            a.path_index
+                .unwrap_or(u64::MAX)
+                .cmp(&b.path_index.unwrap_or(u64::MAX))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+
+        for (root_idx, root) in roots.into_iter().enumerate() {
+            if ctx.is_cancelled() {
+                return Err(RpcError::cancelled(None));
+            }
+            let matched = runtimes_by_root.get(&root.key);
+            let (inst_id, node_dir, npm_bin) = match matched {
+                Some(list) if list.len() == 1 => {
+                    let rt = &list[0];
+                    (
+                        rt.id.clone(),
+                        rt.root.clone(),
+                        rt.npm_bin.clone().or_else(|| root.npm_bin.clone()),
+                    )
+                }
+                _ => (
+                    unknown_prefix_scope(&root.path, root_idx),
+                    None,
+                    root.npm_bin.clone(),
+                ),
+            };
+
+            if let Some(target) = filter_id
+                && inst_id != target
+            {
+                continue;
+            }
+            let Some(npm_raw) = npm_bin else {
+                warnings.push(format!("missing_npm_bin:{inst_id}"));
+                continue;
+            };
+            let npm_path = PathBuf::from(&npm_raw);
+            let npm_key = normalize_path_key(&npm_path);
+            if !checked_npm.insert(npm_key) {
+                continue;
+            }
+            let node_dir_path = node_dir.as_deref().map(Path::new);
+            match self
+                .runner
+                .outdated_json(&npm_path, node_dir_path, OUTDATED_TIMEOUT)
+            {
+                Ok(Value::Object(map)) => {
+                    for (name, meta) in map {
+                        let current = meta
+                            .get("current")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let wanted = meta
+                            .get("wanted")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let latest = meta
+                            .get("latest")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        if latest.is_some() {
+                            updates.push(json!({
+                                "installation_id": inst_id.clone(),
+                                "name": name,
+                                "current": current,
+                                "wanted": wanted,
+                                "latest": latest
+                            }));
+                        }
+                    }
+                }
+                Ok(_) => warnings.push(format!("outdated_invalid_output:{inst_id}")),
+                Err(reason) => warnings.push(format!("outdated_failed:{inst_id}:{reason}")),
+            }
+        }
+
+        Ok(json!({
+            "updates": updates,
+            "warnings": warnings
+        }))
+    }
+
+    fn handle_install(&self, input: &Value) -> Result<Value, RpcError> {
+        require_confirmation(SERVICE_PROVIDER_NPM_INSTALL, input)?;
+        let npm_bin = require_existing_npm_bin(input)?;
+        let spec = input
+            .get("spec")
+            .or_else(|| input.get("name"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("缺少安装包名称 spec", Some("spec".into())))?;
+        validate_package_spec(spec)?;
+
+        let args = vec![
+            "install".to_owned(),
+            "-g".to_owned(),
+            "--no-audit".to_owned(),
+            "--no-fund".to_owned(),
+            "--".to_owned(),
+            spec.to_owned(),
+        ];
+        let node_dir = npm_bin.parent();
+        let summary = self
+            .runner
+            .run_mutation(&npm_bin, node_dir, &args, MUTATION_TIMEOUT)
+            .map_err(RpcError::internal)?;
+        Ok(json!({
+            "ok": true,
+            "action": "install",
+            "target": spec,
+            "summary": summary
+        }))
+    }
+
+    fn handle_uninstall(&self, input: &Value) -> Result<Value, RpcError> {
+        require_confirmation(SERVICE_PROVIDER_NPM_UNINSTALL, input)?;
+        let npm_bin = require_existing_npm_bin(input)?;
+        let name = input
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("缺少待卸载包名 name", Some("name".into())))?;
+        validate_package_name(name)?;
+
+        let args = vec![
+            "uninstall".to_owned(),
+            "-g".to_owned(),
+            "--".to_owned(),
+            name.to_owned(),
+        ];
+        let node_dir = npm_bin.parent();
+        let summary = self
+            .runner
+            .run_mutation(&npm_bin, node_dir, &args, MUTATION_TIMEOUT)
+            .map_err(RpcError::internal)?;
+        Ok(json!({
+            "ok": true,
+            "action": "uninstall",
+            "target": name,
+            "summary": summary
+        }))
+    }
+
+    fn handle_upgrade(&self, input: &Value) -> Result<Value, RpcError> {
+        require_confirmation(SERVICE_PROVIDER_NPM_UPGRADE, input)?;
+        let npm_bin = require_existing_npm_bin(input)?;
+        let name = input
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("缺少待升级包名 name", Some("name".into())))?;
+        validate_package_name(name)?;
+
+        let target_spec = match input
+            .get("target_version")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(ver) => {
+                let combined = format!("{name}@{ver}");
+                validate_package_spec(&combined)?;
+                combined
+            }
+            None => format!("{name}@latest"),
+        };
+
+        let args = vec![
+            "install".to_owned(),
+            "-g".to_owned(),
+            "--no-audit".to_owned(),
+            "--no-fund".to_owned(),
+            "--".to_owned(),
+            target_spec.clone(),
+        ];
+        let node_dir = npm_bin.parent();
+        let summary = self
+            .runner
+            .run_mutation(&npm_bin, node_dir, &args, MUTATION_TIMEOUT)
+            .map_err(RpcError::internal)?;
+        Ok(json!({
+            "ok": true,
+            "action": "upgrade",
+            "target": target_spec,
+            "summary": summary
+        }))
+    }
+}
+
+fn require_confirmation(service: &str, input: &Value) -> Result<(), RpcError> {
+    if input.get("confirmed").and_then(Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        Err(RpcError::permission_denied(
+            Some(service.to_owned()),
+            "写操作必须先经用户显式确认",
+        ))
+    }
+}
+
+fn require_existing_npm_bin(input: &Value) -> Result<PathBuf, RpcError> {
+    let raw = input
+        .get("npm_bin")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            RpcError::invalid_params(
+                "缺少目标 npm 可执行文件路径 npm_bin",
+                Some("npm_bin".into()),
+            )
+        })?;
+    let path = PathBuf::from(raw);
+    if !fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        return Err(RpcError::invalid_params(
+            "指定的 npm 可执行文件不存在",
+            Some("npm_bin".into()),
+        ));
+    }
+    Ok(path)
+}
+
+/// 严格校验 npm 包名（支持 `@scope/name`，拒绝选项前缀、空白与 shell 元字符）。
+pub fn validate_package_name(name: &str) -> Result<(), RpcError> {
+    if name.is_empty() || name.len() > MAX_PACKAGE_NAME_LEN {
+        return Err(RpcError::invalid_params(
+            "包名长度非法",
+            Some("name".into()),
+        ));
+    }
+    if name.starts_with('-') || name.starts_with('.') || name.contains("..") {
+        return Err(RpcError::invalid_params(
+            "包名禁止以连字符/点开头或包含路径跳转",
+            Some("name".into()),
+        ));
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return Err(RpcError::invalid_params(
+                "作用域包名必须为 @scope/name 格式",
+                Some("name".into()),
+            ));
+        };
+        if pkg.contains('/') || !is_valid_pkg_segment(scope) || !is_valid_pkg_segment(pkg) {
+            return Err(RpcError::invalid_params(
+                "作用域包名含非法字符",
+                Some("name".into()),
+            ));
+        }
+        return Ok(());
+    }
+    if !is_valid_pkg_segment(name) {
+        return Err(RpcError::invalid_params(
+            "包名含非法字符",
+            Some("name".into()),
+        ));
+    }
+    Ok(())
+}
+
+/// 严格校验 npm 包安装规范（`name` 或 `name@version/tag`）。
+pub fn validate_package_spec(spec: &str) -> Result<(), RpcError> {
+    if spec.is_empty() || spec.len() > MAX_PACKAGE_NAME_LEN + 64 {
+        return Err(RpcError::invalid_params(
+            "包规范长度非法",
+            Some("spec".into()),
+        ));
+    }
+    if spec.starts_with('-') || spec.contains("..") || spec.contains(':') {
+        return Err(RpcError::invalid_params(
+            "禁止传递选项、协议地址或路径跳转",
+            Some("spec".into()),
+        ));
+    }
+    let (name, version) = if let Some(rest) = spec.strip_prefix('@') {
+        match rest.find('@') {
+            Some(pos) => (&spec[..pos + 1], Some(&rest[pos + 1..])),
+            None => (spec, None),
+        }
+    } else {
+        match spec.split_once('@') {
+            Some((n, v)) => (n, Some(v)),
+            None => (spec, None),
+        }
+    };
+    validate_package_name(name)?;
+    if let Some(ver) = version
+        && (ver.is_empty()
+            || ver.starts_with('-')
+            || !ver.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'^' | b'~')
+            }))
+    {
+        return Err(RpcError::invalid_params(
+            "版本号或标签含非法字符",
+            Some("spec".into()),
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_pkg_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('.')
+        && !seg.starts_with('-')
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~'))
 }
 
 fn upsert_root(
@@ -304,6 +1089,8 @@ fn upsert_root(
     path: PathBuf,
     path_index: Option<u64>,
     active: bool,
+    npm_bin: Option<String>,
+    source: String,
 ) {
     match map.get_mut(&key) {
         Some(existing) => {
@@ -314,6 +1101,9 @@ fn upsert_root(
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
+            if existing.npm_bin.is_none() {
+                existing.npm_bin = npm_bin;
+            }
         }
         None => {
             map.insert(
@@ -323,6 +1113,8 @@ fn upsert_root(
                     path,
                     path_index,
                     active,
+                    npm_bin,
+                    source,
                 },
             );
         }
@@ -378,7 +1170,6 @@ fn scan_node_modules_dir(
         let Ok(meta) = fs::symlink_metadata(&entry_path) else {
             continue;
         };
-        // 严禁跟随符号链接，防止循环引用或越界扫描。
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             continue;
         }
@@ -470,7 +1261,11 @@ fn read_package_metadata(pkg_dir: &Path, fallback_name: &str) -> ReadMetaOutcome
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
-    ReadMetaOutcome::Found(ScannedPackage { name, version })
+    ReadMetaOutcome::Found(ScannedPackage {
+        name,
+        version,
+        install_path: pkg_dir.to_string_lossy().into_owned(),
+    })
 }
 
 fn unknown_prefix_scope(root: &Path, root_idx: usize) -> String {
@@ -544,5 +1339,30 @@ mod tests {
         assert_eq!(a, "npm:global:node:20.19.0:node-v20:typescript");
         assert_eq!(b, "npm:global:node:22.14.0:node-v22:typescript");
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn validates_package_names_and_specs_strictly() {
+        assert!(validate_package_name("typescript").is_ok());
+        assert!(validate_package_name("@biomejs/biome").is_ok());
+        assert!(validate_package_spec("typescript@5.8.2").is_ok());
+        assert!(validate_package_spec("@biomejs/biome@latest").is_ok());
+
+        for bad in [
+            "",
+            "-g",
+            "--registry=https://evil",
+            "foo && calc",
+            "../evil",
+            "file:./local",
+            "@scope-only",
+            "@a/b/c",
+            "typescript@1.0 && echo",
+        ] {
+            assert!(
+                validate_package_spec(bad).is_err(),
+                "应拒绝非法包规范：{bad}"
+            );
+        }
     }
 }

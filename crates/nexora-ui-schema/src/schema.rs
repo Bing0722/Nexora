@@ -606,10 +606,11 @@ pub fn default_packages_schema_json() -> Value {
                 "id": "installed",
                 "data_source": "packages.list",
                 "columns": [
-                    { "key": "name", "title": "软件名称", "width": 220 },
-                    { "key": "version", "title": "版本", "width": 120 },
-                    { "key": "source", "title": "来源", "width": 120 },
-                    { "key": "runtime", "title": "运行时", "width": 180 }
+                    { "key": "name", "title": "软件名称", "width": 200 },
+                    { "key": "version", "title": "当前版本", "width": 110 },
+                    { "key": "latest", "title": "最新版本", "width": 130 },
+                    { "key": "runtime", "title": "所属运行时", "width": 150 },
+                    { "key": "install_path", "title": "安装路径", "width": 260 }
                 ]
             }
         ]

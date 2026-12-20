@@ -123,6 +123,7 @@ impl NodeVersionProbe for SidecarVersionProbe {
 pub struct RuntimeManagerPlugin {
     probe: Arc<dyn NodeVersionProbe>,
     extra_roots: Vec<PathBuf>,
+    scan_common_roots: bool,
 }
 
 impl Default for RuntimeManagerPlugin {
@@ -132,19 +133,21 @@ impl Default for RuntimeManagerPlugin {
 }
 
 impl RuntimeManagerPlugin {
-    /// 创建使用 [`SystemNodeProbe`] 的运行时管理插件。
+    /// 创建使用 [`SystemNodeProbe`] 并扫描常见安装目录的运行时管理插件。
     pub fn system() -> Self {
         Self {
             probe: Arc::new(SystemNodeProbe),
             extra_roots: Vec::new(),
+            scan_common_roots: true,
         }
     }
 
-    /// 创建使用自定义版本探测器的运行时管理插件。
+    /// 创建使用自定义版本探测器的运行时管理插件（默认不扫描本机常见目录，保持测试隔离）。
     pub fn with_probe(probe: Arc<dyn NodeVersionProbe>) -> Self {
         Self {
             probe,
             extra_roots: Vec::new(),
+            scan_common_roots: false,
         }
     }
 
@@ -251,6 +254,28 @@ impl PluginHandler for RuntimeManagerPlugin {
                     active: false,
                     source: "extra_root",
                 });
+            }
+        }
+
+        if self.scan_common_roots {
+            for root in discover_common_node_roots() {
+                if ctx.is_cancelled() {
+                    return Err(RpcError::cancelled(None));
+                }
+                let dir_key = normalize_path_key(&root);
+                if seen_dirs.contains(&dir_key) {
+                    continue;
+                }
+                if let Some(node_bin) = find_sibling_executable(&root, "node") {
+                    seen_dirs.insert(dir_key);
+                    node_candidates.push(NodeCandidate {
+                        dir: root,
+                        node_bin,
+                        path_index: None,
+                        active: false,
+                        source: "discovered",
+                    });
+                }
             }
         }
 
@@ -369,6 +394,108 @@ fn resolve_global_node_modules(root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// 枚举本机常见 Node.js 多版本管理器与默认安装目录（只读、跳过符号链接）。
+pub fn discover_common_node_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |path: PathBuf| {
+        if path.as_os_str().is_empty() || !is_existing_dir(&path) {
+            return;
+        }
+        let key = normalize_path_key(&path);
+        if seen.insert(key) {
+            roots.push(path);
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(env_key) {
+                push_unique(PathBuf::from(base).join("nodejs"));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local_path = PathBuf::from(local);
+            push_unique(local_path.join("Programs").join("nodejs"));
+            let volta_node = local_path
+                .join("Volta")
+                .join("tools")
+                .join("image")
+                .join("node");
+            for child in list_non_symlink_subdirs(&volta_node) {
+                push_unique(child);
+            }
+        }
+        if let Some(nvm_sym) = std::env::var_os("NVM_SYMLINK") {
+            push_unique(PathBuf::from(nvm_sym));
+        }
+        if let Some(nvm_home) = std::env::var_os("NVM_HOME") {
+            for child in list_non_symlink_subdirs(Path::new(&nvm_home)) {
+                push_unique(child);
+            }
+        }
+        if let Some(fnm_dir) = std::env::var_os("FNM_DIR") {
+            for child in list_fnm_node_dirs(Path::new(&fnm_dir)) {
+                push_unique(child);
+            }
+        } else if let Some(appdata) = std::env::var_os("APPDATA") {
+            for child in list_fnm_node_dirs(&PathBuf::from(appdata).join("fnm")) {
+                push_unique(child);
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let scoop_apps = PathBuf::from(profile).join("scoop").join("apps");
+            push_unique(scoop_apps.join("nodejs").join("current"));
+            push_unique(scoop_apps.join("nodejs-lts").join("current"));
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_path = PathBuf::from(home);
+            for child in
+                list_non_symlink_subdirs(&home_path.join(".nvm").join("versions").join("node"))
+            {
+                push_unique(child.join("bin"));
+            }
+            for child in list_fnm_node_dirs(&home_path.join(".local").join("share").join("fnm")) {
+                push_unique(child.join("bin"));
+            }
+        }
+    }
+
+    roots
+}
+
+fn list_non_symlink_subdirs(parent: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_dir()
+        {
+            result.push(path);
+        }
+    }
+    result.sort();
+    result
+}
+
+fn list_fnm_node_dirs(fnm_dir: &Path) -> Vec<PathBuf> {
+    let versions_dir = fnm_dir.join("node-versions");
+    list_non_symlink_subdirs(&versions_dir)
+        .into_iter()
+        .map(|ver| ver.join("installation"))
+        .filter(|path| is_existing_dir(path))
+        .collect()
+}
+
 fn find_sibling_executable(dir: &Path, name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let candidates = [
@@ -429,5 +556,26 @@ mod tests {
         assert_eq!(a, "node:20.19.0:bin");
         assert_eq!(b, "node:20.19.0:bin:1");
         assert_eq!(c, "node:unknown:bin");
+    }
+
+    #[test]
+    fn enumerates_fnm_and_nvm_version_directories_without_symlinks() {
+        let root = std::env::temp_dir().join(format!("nexora-rt-disc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let nvm_v20 = root.join("nvm").join("v20.19.0");
+        let fnm_v22 = root
+            .join("fnm")
+            .join("node-versions")
+            .join("v22.14.0")
+            .join("installation");
+        fs::create_dir_all(&nvm_v20).unwrap();
+        fs::create_dir_all(&fnm_v22).unwrap();
+
+        let nvm_dirs = list_non_symlink_subdirs(&root.join("nvm"));
+        let fnm_dirs = list_fnm_node_dirs(&root.join("fnm"));
+        assert_eq!(nvm_dirs, vec![nvm_v20]);
+        assert_eq!(fnm_dirs, vec![fnm_v22]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

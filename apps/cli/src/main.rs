@@ -11,7 +11,7 @@ use nexora_host::{PluginHost, PluginLifecycleState};
 use nexora_plugin_environment::{EnvironmentManagerPlugin, PLUGIN_ID as ENV_PLUGIN_ID};
 use nexora_plugin_packages::{
     COMMAND_PACKAGES_REFRESH, PLUGIN_ID as PACKAGES_PLUGIN_ID, PackageManagerPlugin,
-    SERVICE_PACKAGES_LIST, VIEW_PACKAGES,
+    SERVICE_PACKAGES_LIST, SERVICE_PACKAGES_OUTDATED, VIEW_PACKAGES,
 };
 use nexora_plugin_runtime::{
     NodeVersionProbe, PLUGIN_ID as RUNTIME_PLUGIN_ID, RuntimeManagerPlugin, SidecarVersionProbe,
@@ -56,7 +56,10 @@ fn build_live_host(path_dirs: Vec<PathBuf>, no_runtime: bool) -> Result<PluginHo
                 format!("onView:{VIEW_PACKAGES}"),
                 format!("onService:{SERVICE_PACKAGES_LIST}"),
             ],
-            allowed_services: vec!["provider.npm.list".to_owned()],
+            allowed_services: vec![
+                "provider.npm.list".to_owned(),
+                "provider.npm.outdated".to_owned(),
+            ],
             views: vec![ViewContribution {
                 id: VIEW_PACKAGES.to_owned(),
                 title: "软件包管理".to_owned(),
@@ -65,10 +68,16 @@ fn build_live_host(path_dirs: Vec<PathBuf>, no_runtime: bool) -> Result<PluginHo
                 id: COMMAND_PACKAGES_REFRESH.to_owned(),
                 title: "刷新软件包".to_owned(),
             }],
-            services: vec![ServiceContribution {
-                id: SERVICE_PACKAGES_LIST.to_owned(),
-                version: "1.0.0".to_owned(),
-            }],
+            services: vec![
+                ServiceContribution {
+                    id: SERVICE_PACKAGES_LIST.to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: SERVICE_PACKAGES_OUTDATED.to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+            ],
         })
         .map_err(|err| err.to_string())?;
     builtin.register_handler(PACKAGES_PLUGIN_ID, Arc::new(PackageManagerPlugin));
@@ -89,13 +98,24 @@ fn build_live_host(path_dirs: Vec<PathBuf>, no_runtime: bool) -> Result<PluginHo
             ],
             views: Vec::new(),
             commands: Vec::new(),
-            services: vec![ServiceContribution {
-                id: "provider.npm.list".to_owned(),
-                version: "1.0.0".to_owned(),
-            }],
+            services: vec![
+                ServiceContribution {
+                    id: "provider.npm.list".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.npm.outdated".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+            ],
         })
         .map_err(|err| err.to_string())?;
-    builtin.register_handler(NPM_PLUGIN_ID, Arc::new(NpmProviderPlugin));
+    let npm_plugin = if path_dirs.is_empty() {
+        NpmProviderPlugin::system()
+    } else {
+        NpmProviderPlugin::default()
+    };
+    builtin.register_handler(NPM_PLUGIN_ID, Arc::new(npm_plugin));
 
     let using_fixed_paths = !path_dirs.is_empty();
     let env_plugin = if using_fixed_paths {

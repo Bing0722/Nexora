@@ -1,6 +1,7 @@
 //! GPUI 实体只持有页面与会话快照。入口负责后台 IO 与更新线程的生命周期。
 mod copy;
 mod kit;
+mod packages_dialogs;
 mod schema_view;
 mod settings;
 mod theme;
@@ -14,8 +15,8 @@ use gpui_kit::{
     *,
 };
 use nexora_core::{
-    Command, Commands, Event, Job, PackageQueryResult, PackagesHost, Page, Preferences, Receipt,
-    Receiver, Release, ThemePreset, Updates,
+    Command, Commands, Event, Job, PackageHostEvent, PackageQueryResult, PackagesHost, Page,
+    Preferences, Receipt, Receiver, Release, ThemePreset, Updates,
 };
 use settings::SettingsSection;
 use std::{
@@ -43,7 +44,7 @@ pub fn run(
     updates: Updates,
     update_events: Receiver<()>,
     packages_host: PackagesHost,
-    packages_events: Receiver<PackageQueryResult>,
+    packages_events: Receiver<PackageHostEvent>,
 ) {
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
@@ -143,7 +144,7 @@ impl Workstation {
         updates: Updates,
         update_events: Receiver<()>,
         packages_host: PackagesHost,
-        packages_events: Receiver<PackageQueryResult>,
+        packages_events: Receiver<PackageHostEvent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -177,10 +178,10 @@ impl Workstation {
         });
         let packages_window = window.window_handle();
         let packages_listener = cx.spawn(async move |this, cx| {
-            while let Ok(result) = packages_events.recv().await {
+            while let Ok(host_event) = packages_events.recv().await {
                 let updated = packages_window
                     .update(cx, |_, w, cx| {
-                        this.update(cx, |this, cx| this.receive_packages(result, w, cx))
+                        this.update(cx, |this, cx| this.receive_host_event(host_event, w, cx))
                     })
                     .and_then(|res| res);
                 if updated.is_err() {
@@ -252,6 +253,9 @@ impl Workstation {
                 if self.page != page {
                     self.page = page;
                     self.page_epoch = self.page_epoch.wrapping_add(1);
+                    if page == Page::Packages && self.ready && !self.packages.has_live_scanned {
+                        self.refresh_packages_all(false, window, cx);
+                    }
                 }
             }
             Ok(Receipt::Queued(id)) => match cmd {
@@ -346,6 +350,9 @@ impl Workstation {
                         }
                         self.refresh_packages_schema(false, window, cx);
                         self.send(Command::Run(Job::LoadPackageSnapshot), window, cx);
+                        if !self.packages.has_live_scanned {
+                            self.refresh_packages_all(false, window, cx);
+                        }
                         if self.prefs.auto_check_updates {
                             self.updates.check(self.prefs.auto_download_updates);
                         }
@@ -494,6 +501,49 @@ impl Workstation {
             }
         }
         cx.notify();
+    }
+
+    fn receive_host_event(
+        &mut self,
+        event: PackageHostEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PackageHostEvent::Refreshed(result) => self.receive_packages(result, window, cx),
+            PackageHostEvent::OutdatedChecked { generation, result } => {
+                let en = self.prefs.english;
+                if let Some(ok) = self
+                    .packages
+                    .apply_outdated_result(generation, result, en, cx)
+                {
+                    let (kind, msg) = if ok {
+                        (toast::ToastKind::Success, copy::pkg_outdated_done(en))
+                    } else {
+                        (toast::ToastKind::Error, copy::pkg_outdated_failed(en))
+                    };
+                    toast::push(
+                        window,
+                        cx,
+                        kind,
+                        self.prefs.toast_placement,
+                        copy::page_title(Page::Packages, en),
+                        msg,
+                    );
+                }
+                cx.notify();
+            }
+            PackageHostEvent::MutationFinished {
+                kind,
+                target,
+                installation_id,
+                result,
+                ..
+            } => {
+                self.handle_mutation_finished(kind, target, installation_id, result, window, cx);
+                cx.notify();
+            }
+        }
     }
 
     fn receive_packages(

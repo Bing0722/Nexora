@@ -164,10 +164,6 @@ pub const fn schema_partial_warning(english: bool) -> &'static str {
     )
 }
 
-pub const fn runtime_field(english: bool) -> &'static str {
-    tr(english, "运行时", "Runtime")
-}
-
 pub fn schema_columns_count(count: usize, english: bool) -> String {
     if english {
         format!("{count} columns")
@@ -239,9 +235,217 @@ pub const fn orphan_prefix_warning(english: bool) -> &'static str {
 pub const fn packages_query_note(english: bool) -> &'static str {
     tr(
         english,
-        "点击刷新可同步重载 views/packages.json 并经插件宿主只读采集 npm 全局包；结果会写入 state.db 供下次启动恢复。",
-        "Refresh reloads views/packages.json and scans global npm packages read-only via the plugin host, persisting snapshots to state.db.",
+        "自动探测本机多套 Node.js 与 npm 全局前缀路径，支持搜索、检查可升级版本及受确认的安装、升级与卸载。",
+        "Detects Node.js and global npm prefixes, with search, upgrade checks, and confirmed install, upgrade, and uninstall.",
     )
+}
+
+pub const fn pkg_install_btn(english: bool) -> &'static str {
+    tr(english, "安装软件包…", "Install package…")
+}
+
+pub const fn pkg_check_updates_btn(english: bool) -> &'static str {
+    tr(english, "检查升级", "Check upgrades")
+}
+
+pub const fn pkg_checking_updates(english: bool) -> &'static str {
+    tr(english, "检查升级中…", "Checking…")
+}
+
+pub const fn pkg_refresh_btn(english: bool) -> &'static str {
+    tr(english, "刷新", "Refresh")
+}
+
+pub const fn pkg_env_all(english: bool) -> &'static str {
+    tr(english, "全部环境", "All environments")
+}
+
+pub const fn pkg_env_active_badge(english: bool) -> &'static str {
+    tr(english, "当前 PATH", "Active PATH")
+}
+
+pub const fn pkg_env_secondary_badge(english: bool) -> &'static str {
+    tr(english, "其他路径", "Other path")
+}
+
+pub const fn pkg_env_orphan_badge(english: bool) -> &'static str {
+    tr(english, "独立前缀", "Orphan prefix")
+}
+
+pub const fn pkg_search_placeholder(english: bool) -> &'static str {
+    tr(
+        english,
+        "搜索包名、版本或路径…",
+        "Search name, version, or path…",
+    )
+}
+
+pub const fn pkg_filter_all(english: bool) -> &'static str {
+    tr(english, "全部", "All")
+}
+
+pub fn pkg_filter_outdated(count: usize, english: bool) -> String {
+    if english {
+        format!("Upgrades ({count})")
+    } else {
+        format!("可升级 ({count})")
+    }
+}
+
+pub fn pkg_paths_detected(count: usize, english: bool) -> String {
+    if english {
+        format!("Detected {count} npm paths")
+    } else {
+        format!("已检测到 {count} 个 npm 路径")
+    }
+}
+
+pub const fn pkg_no_installations(english: bool) -> &'static str {
+    tr(
+        english,
+        "尚未检测到可用的 npm 安装路径，请点击刷新扫描或确认系统已安装 Node.js。",
+        "No npm installation paths detected yet. Refresh to scan or verify Node.js is installed.",
+    )
+}
+
+pub const fn pkg_upgrade_btn(english: bool) -> &'static str {
+    tr(english, "升级…", "Upgrade…")
+}
+
+pub fn pkg_upgrade_to_btn(version: &str, english: bool) -> String {
+    if english {
+        format!("Upgrade to {version}…")
+    } else {
+        format!("升级至 {version}…")
+    }
+}
+
+pub const fn pkg_uninstall_btn(english: bool) -> &'static str {
+    tr(english, "卸载…", "Uninstall…")
+}
+
+pub const fn pkg_latest_unchecked(english: bool) -> &'static str {
+    tr(english, "未检查", "Unchecked")
+}
+
+pub const fn pkg_latest_current(english: bool) -> &'static str {
+    tr(english, "最新", "Up to date")
+}
+
+pub const fn pkg_install_dialog_title(english: bool) -> &'static str {
+    tr(english, "安装全局 npm 软件包", "Install global npm package")
+}
+
+pub const fn pkg_install_spec_label(english: bool) -> &'static str {
+    tr(
+        english,
+        "包名或版本（如 typescript 或 @biomejs/biome@1.9.4）",
+        "Package name or version (e.g. typescript or @biomejs/biome@1.9.4)",
+    )
+}
+
+pub const fn pkg_install_spec_placeholder(english: bool) -> &'static str {
+    tr(english, "例如 typescript", "e.g. typescript")
+}
+
+pub const fn pkg_target_env_label(english: bool) -> &'static str {
+    tr(
+        english,
+        "目标 npm 环境与路径",
+        "Target npm environment and path",
+    )
+}
+
+pub const fn pkg_command_preview_label(english: bool) -> &'static str {
+    tr(english, "将执行的命令", "Command to run")
+}
+
+pub const fn pkg_confirm_install(english: bool) -> &'static str {
+    tr(english, "确认安装", "Install")
+}
+
+pub const fn pkg_confirm_upgrade(english: bool) -> &'static str {
+    tr(english, "确认升级", "Upgrade")
+}
+
+pub const fn pkg_confirm_uninstall(english: bool) -> &'static str {
+    tr(english, "确认卸载", "Uninstall")
+}
+
+pub const fn pkg_cancel(english: bool) -> &'static str {
+    tr(english, "取消", "Cancel")
+}
+
+pub const fn pkg_upgrade_dialog_title(english: bool) -> &'static str {
+    tr(english, "升级全局软件包", "Upgrade global package")
+}
+
+pub const fn pkg_uninstall_dialog_title(english: bool) -> &'static str {
+    tr(english, "卸载全局软件包", "Uninstall global package")
+}
+
+pub const fn pkg_uninstall_warn(english: bool) -> &'static str {
+    tr(
+        english,
+        "此操作将从所选 npm 全局前缀中移除该包，取消不会产生任何系统修改。",
+        "This removes the package from the selected global npm prefix. Canceling makes no changes.",
+    )
+}
+
+pub const fn pkg_mutating_busy(english: bool) -> &'static str {
+    tr(
+        english,
+        "正在执行包操作，请等待完成…",
+        "Package operation in progress…",
+    )
+}
+
+pub const fn pkg_outdated_done(english: bool) -> &'static str {
+    tr(english, "可升级版本检查完成。", "Upgrade check finished.")
+}
+
+pub const fn pkg_outdated_failed(english: bool) -> &'static str {
+    tr(
+        english,
+        "检查升级失败，请稍后重试。",
+        "Upgrade check failed; try again later.",
+    )
+}
+
+pub const fn pkg_mutation_ok(english: bool) -> &'static str {
+    tr(
+        english,
+        "操作完成，正在刷新列表。",
+        "Operation succeeded; refreshing list.",
+    )
+}
+
+pub const fn pkg_mutation_failed(english: bool) -> &'static str {
+    tr(
+        english,
+        "操作失败，请检查权限或网络后重试。",
+        "Operation failed; check permissions or network.",
+    )
+}
+
+pub const fn pkg_missing_npm_bin(english: bool) -> &'static str {
+    tr(
+        english,
+        "未能定位该包所属的 npm 可执行文件路径，暂不可执行写操作。",
+        "Could not locate the npm executable for this package; mutations are disabled.",
+    )
+}
+
+pub const fn pkg_npm_path_label(english: bool) -> &'static str {
+    tr(english, "npm 路径", "npm path")
+}
+
+pub const fn pkg_node_path_label(english: bool) -> &'static str {
+    tr(english, "Node 路径", "Node path")
+}
+
+pub const fn pkg_prefix_path_label(english: bool) -> &'static str {
+    tr(english, "全局包目录", "Global modules")
 }
 
 pub const fn portable_edition(english: bool) -> &'static str {

@@ -1,9 +1,10 @@
 //! 软件包快照数据契约、持久化错误分类及后台插件宿主桥接。
 //!
 //! UI 仅持有 [`PackagesHost`] 命令句柄与事件接收端，
-//! 实际查询与关停运行在独立的 `nexora-host` 后台线程中，避免阻塞界面线程。
+//! 实际查询、升级检查、受确认写操作与关停均运行在独立的 `nexora-host` 后台线程中。
 
 use async_channel::{Receiver, Sender, TrySendError};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
 use std::io;
@@ -20,6 +21,44 @@ pub const DEFAULT_PACKAGES_SCOPE: &str = "global";
 const HOST_QUEUE_CAPACITY: usize = 8;
 const HOST_EVENTS_CAPACITY: usize = 32;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_OUTDATED_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 已检测到的单个 npm / Node.js 安装路径元数据。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NpmInstallation {
+    /// 稳定安装标识（如 `"node:20.19.0:nodejs"` 或 `"unknown:npm"`）。
+    pub id: String,
+    /// 面向界面的简短展示名称。
+    pub label: String,
+    /// 关联 Node.js 版本（未知时为 `None`）。
+    #[serde(default)]
+    pub node_version: Option<String>,
+    /// Node.js 可执行文件路径。
+    #[serde(default)]
+    pub node_bin: Option<String>,
+    /// npm 可执行文件路径。
+    #[serde(default)]
+    pub npm_bin: Option<String>,
+    /// npm 全局前缀目录。
+    #[serde(default)]
+    pub prefix: String,
+    /// npm 全局 `node_modules` 目录。
+    #[serde(default)]
+    pub global_node_modules: String,
+    /// 在 `PATH` 中的优先级索引（未命中 `PATH` 时为 `None`）。
+    #[serde(default)]
+    pub path_index: Option<u64>,
+    /// 是否为当前 `PATH` 生效的首要实例。
+    #[serde(default)]
+    pub active: bool,
+    /// 发现来源（`"path"` / `"discovered"` / `"extra_root"`）。
+    #[serde(default)]
+    pub source: String,
+    /// 该前缀下已扫描到的全局包数量。
+    #[serde(default)]
+    pub package_count: usize,
+}
 
 /// 单个可持久化的软件包查询快照。
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +73,8 @@ pub struct PackageSnapshot {
     pub collected_at_ms: u64,
     /// 规范化表格行数据（每行必须含页内唯一非空字符串 `id`）。
     pub rows: Vec<Value>,
+    /// 本次检测到的全部 npm 安装环境与路径列表。
+    pub installations: Vec<NpmInstallation>,
     /// 局部降级警告列表（如 `"runtime_unavailable"`）。
     pub warnings: Vec<String>,
 }
@@ -43,10 +84,55 @@ impl PackageSnapshot {
     pub fn to_table_payload_json(&self) -> Value {
         json!({
             "rows": self.rows,
+            "installations": self.installations,
             "warnings": self.warnings,
             "next_cursor": null
         })
     }
+}
+
+/// 单个全局包的可升级版本检测结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageOutdatedEntry {
+    /// 所属 npm 安装环境标识。
+    pub installation_id: String,
+    /// 包名。
+    pub name: String,
+    /// 当前安装版本。
+    #[serde(default)]
+    pub current: Option<String>,
+    /// 语义范围推荐版本。
+    #[serde(default)]
+    pub wanted: Option<String>,
+    /// 远端最新版本。
+    #[serde(default)]
+    pub latest: Option<String>,
+}
+
+/// 软件包写操作类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageMutationKind {
+    /// 安装全局包。
+    Install,
+    /// 卸载全局包。
+    Uninstall,
+    /// 升级全局包。
+    Upgrade,
+}
+
+/// 已获界面显式确认的 npm 全局包写操作请求。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageMutationRequest {
+    /// 操作类型。
+    pub kind: PackageMutationKind,
+    /// 目标 npm 安装环境标识。
+    pub installation_id: String,
+    /// 目标 `npm` 可执行文件路径。
+    pub npm_bin: String,
+    /// 包名或安装包规范（如 `typescript` 或 `@biomejs/biome@1.9.4`）。
+    pub target: String,
+    /// 升级目标版本（为空则升至 `latest`）。
+    pub target_version: Option<String>,
 }
 
 /// 快照存储层错误分类（区分可重试、只读、损坏、未来版本与迁移失败）。
@@ -104,14 +190,14 @@ impl fmt::Display for SnapshotStorageError {
 
 impl std::error::Error for SnapshotStorageError {}
 
-/// 后台宿主执行软件包采集时的失败分类。
+/// 后台宿主执行软件包操作时的失败分类。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PackageQueryError {
     /// 上游服务不可用（如 `-32001`）。
     ServiceUnavailable,
     /// 插件宿主通道已断开。
     Disconnected,
-    /// 查询超时。
+    /// 请求超时。
     Timeout,
     /// 宿主正在关停，停止受理新请求。
     ShuttingDown,
@@ -126,10 +212,10 @@ impl fmt::Display for PackageQueryError {
         match self {
             Self::ServiceUnavailable => f.write_str("采集服务不可用"),
             Self::Disconnected => f.write_str("插件宿主连接已断开"),
-            Self::Timeout => f.write_str("采集请求超时"),
+            Self::Timeout => f.write_str("请求超时"),
             Self::ShuttingDown => f.write_str("宿主正在关停"),
-            Self::Busy => f.write_str("采集队列已满"),
-            Self::Failed(detail) => write!(f, "采集失败：{detail}"),
+            Self::Busy => f.write_str("任务队列已满"),
+            Self::Failed(detail) => write!(f, "{detail}"),
         }
     }
 }
@@ -147,7 +233,34 @@ pub struct PackageQueryResult {
     pub payload: Result<PackageSnapshot, PackageQueryError>,
 }
 
-/// 注入给后台宿主线程的软件包采集执行器契约。
+/// 后台宿主发往 UI 的统一软件包事件。
+#[derive(Clone, Debug)]
+pub enum PackageHostEvent {
+    /// 全量列表刷新完成。
+    Refreshed(PackageQueryResult),
+    /// 可升级版本检查完成。
+    OutdatedChecked {
+        /// 请求代次号。
+        generation: u64,
+        /// 检查结果（包含最新条目与可选告警）。
+        result: Result<(Vec<PackageOutdatedEntry>, Vec<String>), PackageQueryError>,
+    },
+    /// 安装 / 升级 / 卸载写操作完成。
+    MutationFinished {
+        /// 请求代次号。
+        generation: u64,
+        /// 操作类型。
+        kind: PackageMutationKind,
+        /// 目标包名或规范。
+        target: String,
+        /// 目标 npm 安装环境标识。
+        installation_id: String,
+        /// 结果摘要或错误。
+        result: Result<String, PackageQueryError>,
+    },
+}
+
+/// 注入给后台宿主线程的软件包操作执行器契约。
 pub trait PackageQueryExecutor: Send + Sync + 'static {
     /// 执行一次只读软件包查询并返回快照。
     fn query_packages(
@@ -156,24 +269,131 @@ pub trait PackageQueryExecutor: Send + Sync + 'static {
         timeout: Duration,
     ) -> Result<PackageSnapshot, PackageQueryError>;
 
-    /// 通知底层宿主停止受理并回收子进程（必须可在查询进行中并发调用）。
+    /// 检查指定（或全部）npm 安装环境的可升级包版本。
+    fn check_outdated(
+        &self,
+        _installation_id: Option<&str>,
+        _timeout: Duration,
+    ) -> Result<(Vec<PackageOutdatedEntry>, Vec<String>), PackageQueryError> {
+        Err(PackageQueryError::ServiceUnavailable)
+    }
+
+    /// 执行已获确认的 npm 全局包写操作。
+    fn run_mutation(
+        &self,
+        _request: &PackageMutationRequest,
+        _timeout: Duration,
+    ) -> Result<String, PackageQueryError> {
+        Err(PackageQueryError::ServiceUnavailable)
+    }
+
+    /// 通知底层宿主停止受理并回收子进程（必须可在请求进行中并发调用）。
     fn shutdown(&self, grace: Duration);
+}
+
+enum HostRequest {
+    Refresh(u64),
+    CheckOutdated {
+        generation: u64,
+        installation_id: Option<String>,
+    },
+    Mutate {
+        generation: u64,
+        request: PackageMutationRequest,
+    },
 }
 
 /// 交给 UI 线程使用的可克隆宿主命令句柄。
 #[derive(Clone)]
 pub struct PackagesHost {
-    queue: Sender<u64>,
+    queue: Sender<HostRequest>,
     shutting_down: Arc<AtomicBool>,
 }
 
 impl PackagesHost {
     /// 非阻塞提交一次按代次标记的软件包刷新请求。
     pub fn request_refresh(&self, generation: u64) -> Result<(), PackageQueryError> {
+        self.send(HostRequest::Refresh(generation))
+    }
+
+    /// 非阻塞提交一次可升级版本检查请求。
+    pub fn request_check_outdated(
+        &self,
+        generation: u64,
+        installation_id: Option<String>,
+    ) -> Result<(), PackageQueryError> {
+        self.send(HostRequest::CheckOutdated {
+            generation,
+            installation_id,
+        })
+    }
+
+    /// 非阻塞提交一次已获用户确认的安装请求。
+    pub fn request_install(
+        &self,
+        generation: u64,
+        installation_id: String,
+        npm_bin: String,
+        spec: String,
+    ) -> Result<(), PackageQueryError> {
+        self.send(HostRequest::Mutate {
+            generation,
+            request: PackageMutationRequest {
+                kind: PackageMutationKind::Install,
+                installation_id,
+                npm_bin,
+                target: spec,
+                target_version: None,
+            },
+        })
+    }
+
+    /// 非阻塞提交一次已获用户确认的卸载请求。
+    pub fn request_uninstall(
+        &self,
+        generation: u64,
+        installation_id: String,
+        npm_bin: String,
+        name: String,
+    ) -> Result<(), PackageQueryError> {
+        self.send(HostRequest::Mutate {
+            generation,
+            request: PackageMutationRequest {
+                kind: PackageMutationKind::Uninstall,
+                installation_id,
+                npm_bin,
+                target: name,
+                target_version: None,
+            },
+        })
+    }
+
+    /// 非阻塞提交一次已获用户确认的升级请求。
+    pub fn request_upgrade(
+        &self,
+        generation: u64,
+        installation_id: String,
+        npm_bin: String,
+        name: String,
+        target_version: Option<String>,
+    ) -> Result<(), PackageQueryError> {
+        self.send(HostRequest::Mutate {
+            generation,
+            request: PackageMutationRequest {
+                kind: PackageMutationKind::Upgrade,
+                installation_id,
+                npm_bin,
+                target: name,
+                target_version,
+            },
+        })
+    }
+
+    fn send(&self, req: HostRequest) -> Result<(), PackageQueryError> {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(PackageQueryError::ShuttingDown);
         }
-        self.queue.try_send(generation).map_err(|err| match err {
+        self.queue.try_send(req).map_err(|err| match err {
             TrySendError::Full(_) => PackageQueryError::Busy,
             TrySendError::Closed(_) => PackageQueryError::ShuttingDown,
         })
@@ -182,19 +402,18 @@ impl PackagesHost {
 
 /// 由应用入口持有的宿主后台线程所有权句柄。
 pub struct PackagesHostWorker {
-    queue: Sender<u64>,
-    events: Sender<PackageQueryResult>,
+    queue: Sender<HostRequest>,
+    events: Sender<PackageHostEvent>,
     shutting_down: Arc<AtomicBool>,
     executor: Arc<dyn PackageQueryExecutor>,
     handle: thread::JoinHandle<()>,
 }
 
 impl PackagesHostWorker {
-    /// 停止受理新查询，触发底层宿主有界关停并等待工作线程退出。
+    /// 停止受理新请求，触发底层宿主有界关停并等待工作线程退出。
     pub fn shutdown(self, grace: Duration) -> thread::Result<()> {
         self.shutting_down.store(true, Ordering::Release);
         self.queue.close();
-        // 主动关停底层宿主以立即解除可能正在等待子进程响应的查询调用。
         self.executor.shutdown(grace);
         self.events.close();
         self.handle.join()
@@ -204,13 +423,9 @@ impl PackagesHostWorker {
 /// 启动独立 `nexora-host` 后台线程，返回命令句柄、事件接收端及关停句柄。
 pub fn start_packages_host(
     executor: impl PackageQueryExecutor,
-) -> io::Result<(
-    PackagesHost,
-    Receiver<PackageQueryResult>,
-    PackagesHostWorker,
-)> {
-    let (queue, requests) = async_channel::bounded::<u64>(HOST_QUEUE_CAPACITY);
-    let (events, receiver) = async_channel::bounded::<PackageQueryResult>(HOST_EVENTS_CAPACITY);
+) -> io::Result<(PackagesHost, Receiver<PackageHostEvent>, PackagesHostWorker)> {
+    let (queue, requests) = async_channel::bounded::<HostRequest>(HOST_QUEUE_CAPACITY);
+    let (events, receiver) = async_channel::bounded::<PackageHostEvent>(HOST_EVENTS_CAPACITY);
     let shutting_down = Arc::new(AtomicBool::new(false));
     let executor: Arc<dyn PackageQueryExecutor> = Arc::new(executor);
 
@@ -220,19 +435,44 @@ pub fn start_packages_host(
     let handle = thread::Builder::new()
         .name("nexora-host".into())
         .spawn(move || {
-            while let Ok(generation) = requests.recv_blocking() {
+            while let Ok(req) = requests.recv_blocking() {
                 if worker_stopping.load(Ordering::Acquire) {
                     break;
                 }
-                let payload = worker_exec.query_packages(generation, DEFAULT_QUERY_TIMEOUT);
-                let collected_at_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                let event = PackageQueryResult {
-                    generation,
-                    collected_at_ms,
-                    payload,
+                let event = match req {
+                    HostRequest::Refresh(generation) => {
+                        let payload = worker_exec.query_packages(generation, DEFAULT_QUERY_TIMEOUT);
+                        let collected_at_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+                        PackageHostEvent::Refreshed(PackageQueryResult {
+                            generation,
+                            collected_at_ms,
+                            payload,
+                        })
+                    }
+                    HostRequest::CheckOutdated {
+                        generation,
+                        installation_id,
+                    } => {
+                        let result = worker_exec
+                            .check_outdated(installation_id.as_deref(), DEFAULT_OUTDATED_TIMEOUT);
+                        PackageHostEvent::OutdatedChecked { generation, result }
+                    }
+                    HostRequest::Mutate {
+                        generation,
+                        request,
+                    } => {
+                        let result = worker_exec.run_mutation(&request, DEFAULT_MUTATION_TIMEOUT);
+                        PackageHostEvent::MutationFinished {
+                            generation,
+                            kind: request.kind,
+                            target: request.target,
+                            installation_id: request.installation_id,
+                            result,
+                        }
+                    }
                 };
                 if worker_events.send_blocking(event).is_err() {
                     break;
@@ -294,6 +534,7 @@ mod tests {
                 generation,
                 collected_at_ms: 42,
                 rows: Vec::new(),
+                installations: Vec::new(),
                 warnings: Vec::new(),
             })
         }
@@ -320,7 +561,9 @@ mod tests {
         .unwrap();
 
         host.request_refresh(1).unwrap();
-        let result = events.recv_blocking().unwrap();
+        let PackageHostEvent::Refreshed(result) = events.recv_blocking().unwrap() else {
+            panic!("预期 Refreshed 事件");
+        };
         assert_eq!(result.generation, 1);
         assert_eq!(result.payload, Err(PackageQueryError::Disconnected));
         assert!(entered_rx.try_recv().is_err());

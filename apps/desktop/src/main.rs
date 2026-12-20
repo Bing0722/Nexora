@@ -3,7 +3,8 @@
 mod single_instance;
 
 use nexora_core::{
-    CommandContribution, DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, PackageQueryError,
+    CommandContribution, DEFAULT_PACKAGES_SCOPE, DEFAULT_PACKAGES_SOURCE, NpmInstallation,
+    PackageMutationKind, PackageMutationRequest, PackageOutdatedEntry, PackageQueryError,
     PackageQueryExecutor, PackageSnapshot, PluginKind, PluginManifest, PluginRegistry, RuntimeKind,
     ServiceContribution, ViewContribution,
 };
@@ -11,7 +12,8 @@ use nexora_host::{HostError, PluginHost};
 use nexora_plugin_environment::{EnvironmentManagerPlugin, PLUGIN_ID as ENV_PLUGIN_ID};
 use nexora_plugin_packages::{
     COMMAND_PACKAGES_REFRESH, PLUGIN_ID as PACKAGES_PLUGIN_ID, PackageManagerPlugin,
-    SERVICE_PACKAGES_LIST, VIEW_PACKAGES,
+    SERVICE_PACKAGES_INSTALL, SERVICE_PACKAGES_LIST, SERVICE_PACKAGES_OUTDATED,
+    SERVICE_PACKAGES_UNINSTALL, SERVICE_PACKAGES_UPGRADE, VIEW_PACKAGES,
 };
 use nexora_plugin_runtime::{PLUGIN_ID as RUNTIME_PLUGIN_ID, RuntimeManagerPlugin};
 use nexora_protocol::{ErrorCode, PROTOCOL_VERSION, UI_SCHEMA_VERSION};
@@ -56,7 +58,13 @@ impl DesktopPackagesExecutor {
                     format!("onView:{VIEW_PACKAGES}"),
                     format!("onService:{SERVICE_PACKAGES_LIST}"),
                 ],
-                allowed_services: vec!["provider.npm.list".to_owned()],
+                allowed_services: vec![
+                    "provider.npm.list".to_owned(),
+                    "provider.npm.outdated".to_owned(),
+                    "provider.npm.install".to_owned(),
+                    "provider.npm.uninstall".to_owned(),
+                    "provider.npm.upgrade".to_owned(),
+                ],
                 views: vec![ViewContribution {
                     id: VIEW_PACKAGES.to_owned(),
                     title: "软件包管理".to_owned(),
@@ -65,10 +73,28 @@ impl DesktopPackagesExecutor {
                     id: COMMAND_PACKAGES_REFRESH.to_owned(),
                     title: "刷新软件包".to_owned(),
                 }],
-                services: vec![ServiceContribution {
-                    id: SERVICE_PACKAGES_LIST.to_owned(),
-                    version: "1.0.0".to_owned(),
-                }],
+                services: vec![
+                    ServiceContribution {
+                        id: SERVICE_PACKAGES_LIST.to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: SERVICE_PACKAGES_OUTDATED.to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: SERVICE_PACKAGES_INSTALL.to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: SERVICE_PACKAGES_UNINSTALL.to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: SERVICE_PACKAGES_UPGRADE.to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                ],
             })
             .map_err(|err| io::Error::other(err.to_string()))?;
         builtin.register_handler(PACKAGES_PLUGIN_ID, Arc::new(PackageManagerPlugin));
@@ -89,13 +115,31 @@ impl DesktopPackagesExecutor {
                 ],
                 views: Vec::new(),
                 commands: Vec::new(),
-                services: vec![ServiceContribution {
-                    id: "provider.npm.list".to_owned(),
-                    version: "1.0.0".to_owned(),
-                }],
+                services: vec![
+                    ServiceContribution {
+                        id: "provider.npm.list".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.npm.outdated".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.npm.install".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.npm.uninstall".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.npm.upgrade".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                ],
             })
             .map_err(|err| io::Error::other(err.to_string()))?;
-        builtin.register_handler(NPM_PLUGIN_ID, Arc::new(NpmProviderPlugin));
+        builtin.register_handler(NPM_PLUGIN_ID, Arc::new(NpmProviderPlugin::system()));
 
         registry
             .register(PluginManifest {
@@ -171,6 +215,11 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
             .and_then(serde_json::Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let installations: Vec<NpmInstallation> = out
+            .get("installations")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
         let warnings = out
             .get("warnings")
             .and_then(serde_json::Value::as_array)
@@ -193,8 +242,87 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
             generation,
             collected_at_ms,
             rows,
+            installations,
             warnings,
         })
+    }
+
+    fn check_outdated(
+        &self,
+        installation_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(Vec<PackageOutdatedEntry>, Vec<String>), PackageQueryError> {
+        let input = match installation_id {
+            Some(id) if !id.is_empty() => json!({ "installation_id": id }),
+            _ => json!({}),
+        };
+        let out = self
+            .handle
+            .block_on(
+                self.host
+                    .invoke_service(SERVICE_PACKAGES_OUTDATED, "^1.0", input, timeout),
+            )
+            .map_err(map_host_error)?;
+        let entries: Vec<PackageOutdatedEntry> = out
+            .get("updates")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let warnings = out
+            .get("warnings")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((entries, warnings))
+    }
+
+    fn run_mutation(
+        &self,
+        request: &PackageMutationRequest,
+        timeout: Duration,
+    ) -> Result<String, PackageQueryError> {
+        let (service, input) = match request.kind {
+            PackageMutationKind::Install => (
+                SERVICE_PACKAGES_INSTALL,
+                json!({
+                    "npm_bin": request.npm_bin,
+                    "spec": request.target,
+                    "confirmed": true
+                }),
+            ),
+            PackageMutationKind::Uninstall => (
+                SERVICE_PACKAGES_UNINSTALL,
+                json!({
+                    "npm_bin": request.npm_bin,
+                    "name": request.target,
+                    "confirmed": true
+                }),
+            ),
+            PackageMutationKind::Upgrade => (
+                SERVICE_PACKAGES_UPGRADE,
+                json!({
+                    "npm_bin": request.npm_bin,
+                    "name": request.target,
+                    "target_version": request.target_version,
+                    "confirmed": true
+                }),
+            ),
+        };
+        let out = self
+            .handle
+            .block_on(self.host.invoke_service(service, "^1.0", input, timeout))
+            .map_err(map_host_error)?;
+        Ok(out
+            .get("summary")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("ok")
+            .to_owned())
     }
 
     fn shutdown(&self, grace: Duration) {

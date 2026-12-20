@@ -6,20 +6,21 @@ use nexora_host::{HostError, PluginHost};
 use nexora_plugin_environment::{EnvironmentManagerPlugin, PLUGIN_ID as ENV_PLUGIN_ID};
 use nexora_plugin_packages::{
     COMMAND_PACKAGES_REFRESH, PLUGIN_ID as PACKAGES_PLUGIN_ID, PackageManagerPlugin,
-    SERVICE_PACKAGES_LIST, VIEW_PACKAGES,
+    SERVICE_PACKAGES_INSTALL, SERVICE_PACKAGES_LIST, SERVICE_PACKAGES_OUTDATED,
+    SERVICE_PACKAGES_UNINSTALL, SERVICE_PACKAGES_UPGRADE, VIEW_PACKAGES,
 };
 use nexora_plugin_runtime::{
     PLUGIN_ID as RUNTIME_PLUGIN_ID, RuntimeManagerPlugin, SidecarVersionProbe,
 };
 use nexora_protocol::{ErrorCode, PROTOCOL_VERSION, UI_SCHEMA_VERSION};
-use nexora_provider_npm::{NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
+use nexora_provider_npm::{NpmCommandRunner, NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
 use nexora_runtime_builtin::BuiltinRuntime;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -152,10 +153,28 @@ fn npm_manifest() -> PluginManifest {
         ],
         views: Vec::new(),
         commands: Vec::new(),
-        services: vec![ServiceContribution {
-            id: "provider.npm.list".to_owned(),
-            version: "1.0.0".to_owned(),
-        }],
+        services: vec![
+            ServiceContribution {
+                id: "provider.npm.list".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            ServiceContribution {
+                id: "provider.npm.outdated".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            ServiceContribution {
+                id: "provider.npm.install".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            ServiceContribution {
+                id: "provider.npm.uninstall".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            ServiceContribution {
+                id: "provider.npm.upgrade".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        ],
     }
 }
 
@@ -172,7 +191,13 @@ fn packages_manifest() -> PluginManifest {
             format!("onView:{VIEW_PACKAGES}"),
             format!("onService:{SERVICE_PACKAGES_LIST}"),
         ],
-        allowed_services: vec!["provider.npm.list".to_owned()],
+        allowed_services: vec![
+            "provider.npm.list".to_owned(),
+            "provider.npm.outdated".to_owned(),
+            "provider.npm.install".to_owned(),
+            "provider.npm.uninstall".to_owned(),
+            "provider.npm.upgrade".to_owned(),
+        ],
         views: vec![ViewContribution {
             id: VIEW_PACKAGES.to_owned(),
             title: "软件包管理".to_owned(),
@@ -181,14 +206,36 @@ fn packages_manifest() -> PluginManifest {
             id: COMMAND_PACKAGES_REFRESH.to_owned(),
             title: "刷新软件包".to_owned(),
         }],
-        services: vec![ServiceContribution {
-            id: SERVICE_PACKAGES_LIST.to_owned(),
-            version: "1.0.0".to_owned(),
-        }],
+        services: vec![
+            ServiceContribution {
+                id: SERVICE_PACKAGES_LIST.to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            ServiceContribution {
+                id: SERVICE_PACKAGES_OUTDATED.to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            ServiceContribution {
+                id: SERVICE_PACKAGES_INSTALL.to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            ServiceContribution {
+                id: SERVICE_PACKAGES_UNINSTALL.to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            ServiceContribution {
+                id: SERVICE_PACKAGES_UPGRADE.to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+        ],
     }
 }
 
-fn build_host(path_dirs: Option<Vec<PathBuf>>, with_runtime: bool) -> PluginHost {
+fn build_host_with_runner(
+    path_dirs: Option<Vec<PathBuf>>,
+    with_runtime: bool,
+    runner: Option<Arc<dyn NpmCommandRunner>>,
+) -> PluginHost {
     let mut registry = PluginRegistry::new();
     let builtin = BuiltinRuntime::new();
 
@@ -196,7 +243,11 @@ fn build_host(path_dirs: Option<Vec<PathBuf>>, with_runtime: bool) -> PluginHost
     builtin.register_handler(PACKAGES_PLUGIN_ID, Arc::new(PackageManagerPlugin));
 
     registry.register(npm_manifest()).expect("注册 npm 插件");
-    builtin.register_handler(NPM_PLUGIN_ID, Arc::new(NpmProviderPlugin));
+    let npm = match runner {
+        Some(r) => NpmProviderPlugin::with_runner(r),
+        None => NpmProviderPlugin::default(),
+    };
+    builtin.register_handler(NPM_PLUGIN_ID, Arc::new(npm));
 
     if let Some(dirs) = path_dirs {
         registry.register(env_manifest()).expect("注册环境插件");
@@ -219,6 +270,47 @@ fn build_host(path_dirs: Option<Vec<PathBuf>>, with_runtime: bool) -> PluginHost
     }
 
     PluginHost::new(registry, Some(Arc::new(builtin)), None)
+}
+
+fn build_host(path_dirs: Option<Vec<PathBuf>>, with_runtime: bool) -> PluginHost {
+    build_host_with_runner(path_dirs, with_runtime, None)
+}
+
+#[derive(Default)]
+struct RecordingRunner {
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl NpmCommandRunner for RecordingRunner {
+    fn global_root(&self, _npm_bin: &Path, _node_dir: Option<&Path>) -> Option<PathBuf> {
+        None
+    }
+
+    fn outdated_json(
+        &self,
+        _npm_bin: &Path,
+        _node_dir: Option<&Path>,
+        _timeout: Duration,
+    ) -> Result<Value, String> {
+        Ok(json!({
+            "typescript": {
+                "current": "5.8.2",
+                "wanted": "5.8.3",
+                "latest": "5.9.0"
+            }
+        }))
+    }
+
+    fn run_mutation(
+        &self,
+        _npm_bin: &Path,
+        _node_dir: Option<&Path>,
+        args: &[String],
+        _timeout: Duration,
+    ) -> Result<String, String> {
+        self.calls.lock().expect("lock").push(args.to_vec());
+        Ok("ok".to_owned())
+    }
 }
 
 #[tokio::test]
@@ -474,6 +566,137 @@ async fn environment_service_rejects_path_traversal_and_never_exposes_other_env_
     assert_eq!(obj.len(), 1, "只允许包含 entries 字段");
     assert!(obj.contains_key("entries"));
     assert_eq!(obj["entries"].as_array().expect("entries 数组").len(), 1);
+
+    host.shutdown_all(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn outdated_and_confirmed_mutations_route_safely_per_installation() {
+    let tmp = TempDir::new("mutations");
+    let node20 = tmp.path().join("node-v20");
+    let node22 = tmp.path().join("node-v22");
+    create_synthetic_node(&node20, "20.19.0", &[("typescript", "5.8.2")]);
+    create_synthetic_node(&node22, "22.14.0", &[("pnpm", "10.6.0")]);
+
+    let runner = Arc::new(RecordingRunner::default());
+    let host = build_host_with_runner(
+        Some(vec![node20.clone(), node22.clone()]),
+        true,
+        Some(runner.clone()),
+    );
+
+    let list_out = host
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({}),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("list 应返回 installations");
+    let installations = list_out["installations"]
+        .as_array()
+        .expect("installations 数组");
+    assert_eq!(installations.len(), 2);
+    assert_eq!(installations[0]["id"], "node:20.19.0:node-v20");
+    assert_eq!(installations[0]["package_count"], 1);
+    assert_eq!(installations[1]["id"], "node:22.14.0:node-v22");
+
+    let outdated = host
+        .invoke_service(
+            SERVICE_PACKAGES_OUTDATED,
+            "^1.0",
+            json!({ "installation_id": "node:20.19.0:node-v20" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("outdated 应成功");
+    let updates = outdated["updates"].as_array().expect("updates 数组");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["name"], "typescript");
+    assert_eq!(updates[0]["latest"], "5.9.0");
+
+    let npm_bin = installations[0]["npm_bin"].as_str().expect("npm_bin");
+
+    // 未确认写操作必须被拒绝（-32003）。
+    let denied = host
+        .invoke_service(
+            SERVICE_PACKAGES_INSTALL,
+            "^1.0",
+            json!({ "npm_bin": npm_bin, "spec": "eslint", "confirmed": false }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("未确认写操作必须拒绝");
+    assert!(
+        matches!(denied, HostError::Rpc(ref rpc) if rpc.error_code() == ErrorCode::PermissionDenied)
+    );
+
+    // 恶意参数必须被拒绝（-32602）。
+    let bad_spec = host
+        .invoke_service(
+            SERVICE_PACKAGES_INSTALL,
+            "^1.0",
+            json!({ "npm_bin": npm_bin, "spec": "--registry=https://evil", "confirmed": true }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("非法 spec 必须拒绝");
+    assert!(
+        matches!(bad_spec, HostError::Rpc(ref rpc) if rpc.error_code() == ErrorCode::InvalidParams)
+    );
+
+    // 经确认的 install / upgrade / uninstall 应通过 `--` 安全传参。
+    host.invoke_service(
+        SERVICE_PACKAGES_INSTALL,
+        "^1.0",
+        json!({ "npm_bin": npm_bin, "spec": "@biomejs/biome@1.9.4", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("install 应成功");
+    host.invoke_service(
+        SERVICE_PACKAGES_UPGRADE,
+        "^1.0",
+        json!({ "npm_bin": npm_bin, "name": "typescript", "target_version": "5.9.0", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("upgrade 应成功");
+    host.invoke_service(
+        SERVICE_PACKAGES_UNINSTALL,
+        "^1.0",
+        json!({ "npm_bin": npm_bin, "name": "typescript", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("uninstall 应成功");
+
+    let recorded = runner.calls.lock().expect("lock").clone();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(
+        recorded[0],
+        vec![
+            "install",
+            "-g",
+            "--no-audit",
+            "--no-fund",
+            "--",
+            "@biomejs/biome@1.9.4"
+        ]
+    );
+    assert_eq!(
+        recorded[1],
+        vec![
+            "install",
+            "-g",
+            "--no-audit",
+            "--no-fund",
+            "--",
+            "typescript@5.9.0"
+        ]
+    );
+    assert_eq!(recorded[2], vec!["uninstall", "-g", "--", "typescript"]);
 
     host.shutdown_all(Duration::from_secs(2)).await;
 }

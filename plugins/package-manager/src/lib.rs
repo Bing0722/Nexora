@@ -1,6 +1,6 @@
 //! Nexora 软件包管理业务插件（`nexora.package-manager`）。
 //!
-//! 仅通过宿主路由调用 `provider.npm.list`，不直接链接任何 Provider 实现。
+//! 仅通过宿主路由调用 `provider.npm.*`，不直接链接任何 Provider 实现。
 
 use nexora_sdk::nexora_protocol::{
     PROTOCOL_VERSION, RpcError, ServiceDescriptor, ServiceInvokeParams, UI_SCHEMA_VERSION,
@@ -17,8 +17,16 @@ pub const VIEW_PACKAGES: &str = "packages";
 pub const COMMAND_PACKAGES_REFRESH: &str = "packages.refresh";
 /// 软件包列表服务标识。
 pub const SERVICE_PACKAGES_LIST: &str = "packages.list";
+/// 软件包可升级检查服务标识。
+pub const SERVICE_PACKAGES_OUTDATED: &str = "packages.outdated";
+/// 软件包安装服务标识。
+pub const SERVICE_PACKAGES_INSTALL: &str = "packages.install";
+/// 软件包卸载服务标识。
+pub const SERVICE_PACKAGES_UNINSTALL: &str = "packages.uninstall";
+/// 软件包升级服务标识。
+pub const SERVICE_PACKAGES_UPGRADE: &str = "packages.upgrade";
 
-/// 只读软件包管理插件。
+/// 软件包管理插件实现。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PackageManagerPlugin;
 
@@ -29,11 +37,33 @@ impl PluginHandler for PackageManagerPlugin {
             protocol: PROTOCOL_VERSION,
             ui_schema: UI_SCHEMA_VERSION,
             capabilities: vec!["view.render".to_owned(), "service.invoke".to_owned()],
-            services: vec![ServiceDescriptor {
-                id: SERVICE_PACKAGES_LIST.to_owned(),
-                version: "1.0.0".to_owned(),
-                permissions: vec!["provider.npm.list".to_owned()],
-            }],
+            services: vec![
+                ServiceDescriptor {
+                    id: SERVICE_PACKAGES_LIST.to_owned(),
+                    version: "1.0.0".to_owned(),
+                    permissions: vec!["provider.npm.list".to_owned()],
+                },
+                ServiceDescriptor {
+                    id: SERVICE_PACKAGES_OUTDATED.to_owned(),
+                    version: "1.0.0".to_owned(),
+                    permissions: vec!["provider.npm.outdated".to_owned()],
+                },
+                ServiceDescriptor {
+                    id: SERVICE_PACKAGES_INSTALL.to_owned(),
+                    version: "1.0.0".to_owned(),
+                    permissions: vec!["provider.npm.install".to_owned()],
+                },
+                ServiceDescriptor {
+                    id: SERVICE_PACKAGES_UNINSTALL.to_owned(),
+                    version: "1.0.0".to_owned(),
+                    permissions: vec!["provider.npm.uninstall".to_owned()],
+                },
+                ServiceDescriptor {
+                    id: SERVICE_PACKAGES_UPGRADE.to_owned(),
+                    version: "1.0.0".to_owned(),
+                    permissions: vec!["provider.npm.upgrade".to_owned()],
+                },
+            ],
         }
     }
 
@@ -56,9 +86,14 @@ impl PluginHandler for PackageManagerPlugin {
         ctx: &PluginContext,
         params: ServiceInvokeParams,
     ) -> Result<Value, RpcError> {
-        if params.service != SERVICE_PACKAGES_LIST {
-            return Err(RpcError::service_unavailable(params.service));
-        }
-        ctx.invoke_service("provider.npm.list", "^1.0", params.input)
+        let target = match params.service.as_str() {
+            SERVICE_PACKAGES_LIST => "provider.npm.list",
+            SERVICE_PACKAGES_OUTDATED => "provider.npm.outdated",
+            SERVICE_PACKAGES_INSTALL => "provider.npm.install",
+            SERVICE_PACKAGES_UNINSTALL => "provider.npm.uninstall",
+            SERVICE_PACKAGES_UPGRADE => "provider.npm.upgrade",
+            _ => return Err(RpcError::service_unavailable(params.service)),
+        };
+        ctx.invoke_service(target, "^1.0", params.input)
     }
 }
