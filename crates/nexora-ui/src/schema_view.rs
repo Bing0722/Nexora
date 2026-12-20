@@ -1,4 +1,4 @@
-//! 多提供者软件包管理工作区（当前交付 `npm`，预留 `cargo` / `vcpkg` / `winget` 独立面板结构）。
+//! 多提供者软件包管理工作区（支持 `npm` / `pnpm` / `cargo` / `vcpkg` / `winget` 独立面板结构）。
 //!
 //! 交互设计：
 //! - 顶部三行固定单行高度（禁止换行），切换 Node.js 版本、多选或运行操作时表格零跳动、零挤压；
@@ -48,10 +48,17 @@ pub(super) enum PackageProviderId {
     Pnpm,
     Cargo,
     Vcpkg,
+    Winget,
 }
 
 impl PackageProviderId {
-    pub(super) const ALL: [Self; 4] = [Self::Npm, Self::Pnpm, Self::Cargo, Self::Vcpkg];
+    pub(super) const ALL: [Self; 5] = [
+        Self::Npm,
+        Self::Pnpm,
+        Self::Cargo,
+        Self::Vcpkg,
+        Self::Winget,
+    ];
 
     pub(super) const fn id(self) -> &'static str {
         match self {
@@ -59,6 +66,7 @@ impl PackageProviderId {
             Self::Pnpm => nexora_core::PACKAGE_PROVIDER_PNPM,
             Self::Cargo => nexora_core::PACKAGE_PROVIDER_CARGO,
             Self::Vcpkg => nexora_core::PACKAGE_PROVIDER_VCPKG,
+            Self::Winget => nexora_core::PACKAGE_PROVIDER_WINGET,
         }
     }
 
@@ -68,6 +76,7 @@ impl PackageProviderId {
             Self::Pnpm => "nexora.provider-pnpm",
             Self::Cargo => "nexora.provider-cargo",
             Self::Vcpkg => "nexora.provider-vcpkg",
+            Self::Winget => "nexora.provider-winget",
         }
     }
 
@@ -77,6 +86,7 @@ impl PackageProviderId {
             "nexora.provider-pnpm" => Some(Self::Pnpm),
             "nexora.provider-cargo" => Some(Self::Cargo),
             "nexora.provider-vcpkg" => Some(Self::Vcpkg),
+            "nexora.provider-winget" => Some(Self::Winget),
             _ => None,
         }
     }
@@ -87,6 +97,7 @@ impl PackageProviderId {
             Self::Pnpm => "pnpm",
             Self::Cargo => "cargo",
             Self::Vcpkg => "vcpkg",
+            Self::Winget => "winget",
         }
     }
 
@@ -95,6 +106,7 @@ impl PackageProviderId {
             nexora_core::PACKAGE_PROVIDER_PNPM => Self::Pnpm,
             nexora_core::PACKAGE_PROVIDER_CARGO => Self::Cargo,
             nexora_core::PACKAGE_PROVIDER_VCPKG => Self::Vcpkg,
+            nexora_core::PACKAGE_PROVIDER_WINGET => Self::Winget,
             _ => Self::Npm,
         }
     }
@@ -105,6 +117,7 @@ impl PackageProviderId {
             Self::Pnpm => format!("pnpm add -g {spec}"),
             Self::Cargo => format!("cargo install {spec}"),
             Self::Vcpkg => format!("vcpkg install {spec}"),
+            Self::Winget => format!("winget install --id {spec} --exact"),
         }
     }
 
@@ -120,6 +133,7 @@ impl PackageProviderId {
                 }
             }
             Self::Vcpkg => "vcpkg upgrade --no-dry-run".to_owned(),
+            Self::Winget => format!("winget upgrade --id {name} --exact"),
         }
     }
 
@@ -129,6 +143,7 @@ impl PackageProviderId {
             Self::Pnpm => format!("pnpm remove -g {name}"),
             Self::Cargo => format!("cargo uninstall {name}"),
             Self::Vcpkg => format!("vcpkg remove {name}"),
+            Self::Winget => format!("winget uninstall --id {name} --exact"),
         }
     }
 }
@@ -1001,7 +1016,7 @@ impl ProviderPackagesData {
     }
 }
 
-/// 软件包声明式视图状态、多提供者数据槽位（`npm` / `pnpm`）与虚拟化 `DataTable` 句柄。
+/// 软件包声明式视图状态、多提供者数据槽位（`npm` / `pnpm` / `cargo` / `vcpkg` / `winget`）与虚拟化 `DataTable` 句柄。
 pub(super) struct PackagesSchemaState {
     pub(super) table_state: Entity<TableState<DynamicTableDelegate>>,
     pub(super) search_input: Entity<InputState>,
@@ -1015,6 +1030,7 @@ pub(super) struct PackagesSchemaState {
     pub(super) pnpm: ProviderPackagesData,
     pub(super) cargo: ProviderPackagesData,
     pub(super) vcpkg: ProviderPackagesData,
+    pub(super) winget: ProviderPackagesData,
     pub(super) io_error: Option<String>,
     pub(super) host_disconnected: bool,
     _table_sub: Subscription,
@@ -1105,6 +1121,7 @@ impl PackagesSchemaState {
             pnpm: ProviderPackagesData::empty_live(),
             cargo: ProviderPackagesData::empty_live(),
             vcpkg: ProviderPackagesData::empty_live(),
+            winget: ProviderPackagesData::empty_live(),
             io_error: None,
             host_disconnected: false,
             _table_sub: table_sub,
@@ -1119,6 +1136,7 @@ impl PackagesSchemaState {
             PackageProviderId::Pnpm => &self.pnpm,
             PackageProviderId::Cargo => &self.cargo,
             PackageProviderId::Vcpkg => &self.vcpkg,
+            PackageProviderId::Winget => &self.winget,
         }
     }
 
@@ -1128,6 +1146,7 @@ impl PackagesSchemaState {
             PackageProviderId::Pnpm => &mut self.pnpm,
             PackageProviderId::Cargo => &mut self.cargo,
             PackageProviderId::Vcpkg => &mut self.vcpkg,
+            PackageProviderId::Winget => &mut self.winget,
         }
     }
 
@@ -1163,6 +1182,7 @@ impl PackagesSchemaState {
             &mut self.pnpm,
             &mut self.cargo,
             &mut self.vcpkg,
+            &mut self.winget,
         ] {
             slot.querying = false;
             slot.checking_outdated = false;

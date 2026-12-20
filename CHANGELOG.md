@@ -1,5 +1,8 @@
 # 更新日志
 
+## v0.1.42 · 2026-12-20
+- feat(packages): 新增 winget 软件包提供者
+
 ## v0.1.41 · 2026-12-20
 - feat(packages): 新增 vcpkg 软件包提供者
 

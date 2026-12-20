@@ -18,5 +18,6 @@ nexora-provider-npm.workspace = true
 nexora-provider-pnpm.workspace = true
 nexora-provider-cargo.workspace = true
 nexora-provider-vcpkg.workspace = true
+nexora-provider-winget.workspace = true
 nexora-runtime-builtin.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

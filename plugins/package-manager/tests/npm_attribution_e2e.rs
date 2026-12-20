@@ -21,6 +21,9 @@ use nexora_provider_pnpm::{PLUGIN_ID as PNPM_PLUGIN_ID, PnpmCommandRunner, PnpmP
 use nexora_provider_vcpkg::{
     PLUGIN_ID as VCPKG_PLUGIN_ID, VcpkgCommandRunner, VcpkgProviderPlugin,
 };
+use nexora_provider_winget::{
+    PLUGIN_ID as WINGET_PLUGIN_ID, WingetCommandRunner, WingetProviderPlugin,
+};
 use nexora_runtime_builtin::BuiltinRuntime;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -260,6 +263,11 @@ fn packages_manifest() -> PluginManifest {
             "provider.vcpkg.install".to_owned(),
             "provider.vcpkg.uninstall".to_owned(),
             "provider.vcpkg.upgrade".to_owned(),
+            "provider.winget.list".to_owned(),
+            "provider.winget.outdated".to_owned(),
+            "provider.winget.install".to_owned(),
+            "provider.winget.uninstall".to_owned(),
+            "provider.winget.upgrade".to_owned(),
         ],
         views: vec![ViewContribution {
             id: VIEW_PACKAGES.to_owned(),
@@ -1543,6 +1551,221 @@ Status: install ok installed\n";
             vec!["install", "nlohmann-json:x64-windows"],
             vec!["upgrade", "--no-dry-run"],
             vec!["remove", "zlib:x64-windows"],
+        ]
+    );
+
+    host.shutdown_all(Duration::from_secs(2)).await;
+}
+
+struct RecordingWingetRunner {
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl WingetCommandRunner for RecordingWingetRunner {
+    fn version(&self, _winget_bin: &Path) -> Option<String> {
+        Some("1.30.320".to_owned())
+    }
+
+    fn list_table(&self, _winget_bin: &Path, _timeout: Duration) -> Result<String, String> {
+        Ok("\
+名称               ID                 版本      可用\n\
+-------------------------------------------------------\n\
+7-Zip              7zip.7zip          26.01     26.06\n\
+Git                Git.Git            2.56.0.4\n\
+2 个软件包已安装。\n"
+            .to_owned())
+    }
+
+    fn upgrade_table(&self, _winget_bin: &Path, _timeout: Duration) -> Result<String, String> {
+        Ok("\
+名称               ID                 版本      可用\n\
+-------------------------------------------------------\n\
+7-Zip              7zip.7zip          26.01     26.06\n\
+1 个升级可用。\n"
+            .to_owned())
+    }
+
+    fn run_mutation(
+        &self,
+        _winget_bin: &Path,
+        args: &[String],
+        _timeout: Duration,
+    ) -> Result<String, String> {
+        self.calls.lock().expect("lock").push(args.to_vec());
+        Ok("ok".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn winget_provider_lists_checks_upgrades_and_runs_confirmed_mutations() {
+    let tmp = TempDir::new("winget-e2e");
+    let winget_dir = tmp.path().join("WindowsApps");
+    fs::create_dir_all(&winget_dir).expect("创建 winget 目录");
+    #[cfg(windows)]
+    write_file(&winget_dir.join("winget.exe"), "synthetic");
+    #[cfg(not(windows))]
+    write_file(&winget_dir.join("winget"), "synthetic");
+
+    let mut registry = PluginRegistry::new();
+    let builtin = BuiltinRuntime::new();
+    registry.register(packages_manifest()).expect("注册包插件");
+    builtin.register_handler(PACKAGES_PLUGIN_ID, Arc::new(PackageManagerPlugin));
+    registry.register(env_manifest()).expect("注册环境插件");
+    builtin.register_handler(
+        ENV_PLUGIN_ID,
+        Arc::new(EnvironmentManagerPlugin::with_path_entries(vec![
+            winget_dir,
+        ])),
+    );
+    registry
+        .register(PluginManifest {
+            id: WINGET_PLUGIN_ID.to_owned(),
+            name: "WinGet Provider".to_owned(),
+            version: "0.1.0".to_owned(),
+            kind: PluginKind::Provider,
+            protocol: PROTOCOL_VERSION,
+            ui_schema: UI_SCHEMA_VERSION,
+            runtime: RuntimeKind::Builtin,
+            activation_events: vec!["onService:provider.winget.list".to_owned()],
+            allowed_services: vec!["env.path.resolve".to_owned()],
+            views: Vec::new(),
+            commands: Vec::new(),
+            services: vec![
+                ServiceContribution {
+                    id: "provider.winget.list".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.winget.outdated".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.winget.install".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.winget.uninstall".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                ServiceContribution {
+                    id: "provider.winget.upgrade".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+            ],
+        })
+        .expect("注册 winget 插件");
+    let runner = Arc::new(RecordingWingetRunner {
+        calls: Mutex::new(Vec::new()),
+    });
+    builtin.register_handler(
+        WINGET_PLUGIN_ID,
+        Arc::new(WingetProviderPlugin::with_runner(runner.clone())),
+    );
+    let host = PluginHost::new(registry, Some(Arc::new(builtin)), None);
+
+    let listed = host
+        .invoke_service(
+            SERVICE_PACKAGES_LIST,
+            "^1.0",
+            json!({ "provider": "winget" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("winget list 应成功");
+    let rows = listed["rows"].as_array().expect("rows 数组");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "7zip.7zip");
+    assert_eq!(rows[0]["version"], "26.01");
+    assert_eq!(rows[1]["name"], "Git.Git");
+
+    let outdated = host
+        .invoke_service(
+            SERVICE_PACKAGES_OUTDATED,
+            "^1.0",
+            json!({ "provider": "winget" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("winget outdated 应成功");
+    let updates = outdated["updates"].as_array().expect("updates 数组");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["name"], "7zip.7zip");
+    assert_eq!(updates[0]["latest"], "26.06");
+
+    let winget_bin = listed["installations"][0]["npm_bin"]
+        .as_str()
+        .expect("winget_bin");
+    let denied = host
+        .invoke_service(
+            SERVICE_PACKAGES_INSTALL,
+            "^1.0",
+            json!({ "provider": "winget", "winget_bin": winget_bin, "spec": "BurntSushi.ripgrep", "confirmed": false }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("未确认 winget 写操作必须拒绝");
+    assert!(
+        matches!(denied, HostError::Rpc(ref rpc) if rpc.error_code() == ErrorCode::PermissionDenied)
+    );
+
+    host.invoke_service(
+        SERVICE_PACKAGES_INSTALL,
+        "^1.0",
+        json!({ "provider": "winget", "winget_bin": winget_bin, "spec": "BurntSushi.ripgrep@14.1.1", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("winget install 应成功");
+    host.invoke_service(
+        SERVICE_PACKAGES_UPGRADE,
+        "^1.0",
+        json!({ "provider": "winget", "winget_bin": winget_bin, "name": "7zip.7zip", "target_version": "26.06", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("winget upgrade 应成功");
+    host.invoke_service(
+        SERVICE_PACKAGES_UNINSTALL,
+        "^1.0",
+        json!({ "provider": "winget", "winget_bin": winget_bin, "name": "Git.Git", "confirmed": true }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("winget uninstall 应成功");
+
+    let recorded = runner.calls.lock().expect("lock").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            vec![
+                "install",
+                "--id",
+                "BurntSushi.ripgrep",
+                "--exact",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+                "--version",
+                "14.1.1",
+            ],
+            vec![
+                "upgrade",
+                "--id",
+                "7zip.7zip",
+                "--exact",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+                "--version",
+                "26.06",
+            ],
+            vec![
+                "uninstall",
+                "--id",
+                "Git.Git",
+                "--exact",
+                "--disable-interactivity",
+            ],
         ]
     );
 

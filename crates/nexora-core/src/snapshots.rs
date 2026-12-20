@@ -23,6 +23,8 @@ pub const PACKAGE_PROVIDER_PNPM: &str = "pnpm";
 pub const PACKAGE_PROVIDER_CARGO: &str = "cargo";
 /// vcpkg 提供者稳定标识。
 pub const PACKAGE_PROVIDER_VCPKG: &str = "vcpkg";
+/// WinGet 提供者稳定标识。
+pub const PACKAGE_PROVIDER_WINGET: &str = "winget";
 /// 默认软件包作用域标识。
 pub const DEFAULT_PACKAGES_SCOPE: &str = "global";
 

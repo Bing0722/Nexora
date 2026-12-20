@@ -21,6 +21,7 @@ use nexora_provider_cargo::{CargoProviderPlugin, PLUGIN_ID as CARGO_PLUGIN_ID};
 use nexora_provider_npm::{NpmProviderPlugin, PLUGIN_ID as NPM_PLUGIN_ID};
 use nexora_provider_pnpm::{PLUGIN_ID as PNPM_PLUGIN_ID, PnpmProviderPlugin};
 use nexora_provider_vcpkg::{PLUGIN_ID as VCPKG_PLUGIN_ID, VcpkgProviderPlugin};
+use nexora_provider_winget::{PLUGIN_ID as WINGET_PLUGIN_ID, WingetProviderPlugin};
 use nexora_runtime_builtin::BuiltinRuntime;
 use nexora_runtime_process::ProcessRuntime;
 use serde_json::json;
@@ -38,6 +39,7 @@ struct DesktopPackagesExecutor {
     pnpm_plugin: Arc<PnpmProviderPlugin>,
     cargo_plugin: Arc<CargoProviderPlugin>,
     vcpkg_plugin: Arc<VcpkgProviderPlugin>,
+    winget_plugin: Arc<WingetProviderPlugin>,
     runtime: Mutex<Option<Runtime>>,
 }
 
@@ -87,6 +89,11 @@ impl DesktopPackagesExecutor {
                     "provider.vcpkg.install".to_owned(),
                     "provider.vcpkg.uninstall".to_owned(),
                     "provider.vcpkg.upgrade".to_owned(),
+                    "provider.winget.list".to_owned(),
+                    "provider.winget.outdated".to_owned(),
+                    "provider.winget.install".to_owned(),
+                    "provider.winget.uninstall".to_owned(),
+                    "provider.winget.upgrade".to_owned(),
                 ],
                 views: vec![ViewContribution {
                     id: VIEW_PACKAGES.to_owned(),
@@ -290,6 +297,46 @@ impl DesktopPackagesExecutor {
 
         registry
             .register(PluginManifest {
+                id: WINGET_PLUGIN_ID.to_owned(),
+                name: "WinGet Provider".to_owned(),
+                version: "0.1.0".to_owned(),
+                kind: PluginKind::Provider,
+                protocol: PROTOCOL_VERSION,
+                ui_schema: UI_SCHEMA_VERSION,
+                runtime: RuntimeKind::Builtin,
+                activation_events: vec!["onService:provider.winget.list".to_owned()],
+                allowed_services: vec!["env.path.resolve".to_owned()],
+                views: Vec::new(),
+                commands: Vec::new(),
+                services: vec![
+                    ServiceContribution {
+                        id: "provider.winget.list".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.winget.outdated".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.winget.install".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.winget.uninstall".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ServiceContribution {
+                        id: "provider.winget.upgrade".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                ],
+            })
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let winget_plugin = Arc::new(WingetProviderPlugin::system());
+        builtin.register_handler(WINGET_PLUGIN_ID, Arc::clone(&winget_plugin) as _);
+
+        registry
+            .register(PluginManifest {
                 id: ENV_PLUGIN_ID.to_owned(),
                 name: "Environment Manager".to_owned(),
                 version: "0.1.0".to_owned(),
@@ -342,6 +389,7 @@ impl DesktopPackagesExecutor {
             pnpm_plugin,
             cargo_plugin,
             vcpkg_plugin,
+            winget_plugin,
             runtime: Mutex::new(Some(runtime)),
         })
     }
@@ -453,6 +501,7 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
                     "pnpm_bin": request.npm_bin,
                     "cargo_bin": request.npm_bin,
                     "vcpkg_bin": request.npm_bin,
+                    "winget_bin": request.npm_bin,
                     "spec": request.target,
                     "confirmed": true
                 }),
@@ -465,6 +514,7 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
                     "pnpm_bin": request.npm_bin,
                     "cargo_bin": request.npm_bin,
                     "vcpkg_bin": request.npm_bin,
+                    "winget_bin": request.npm_bin,
                     "name": request.target,
                     "confirmed": true
                 }),
@@ -477,6 +527,7 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
                     "pnpm_bin": request.npm_bin,
                     "cargo_bin": request.npm_bin,
                     "vcpkg_bin": request.npm_bin,
+                    "winget_bin": request.npm_bin,
                     "name": request.target,
                     "target_version": request.target_version,
                     "confirmed": true
@@ -511,7 +562,8 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
                 let is_pkg_provider = snap.plugin_id == NPM_PLUGIN_ID
                     || snap.plugin_id == PNPM_PLUGIN_ID
                     || snap.plugin_id == CARGO_PLUGIN_ID
-                    || snap.plugin_id == VCPKG_PLUGIN_ID;
+                    || snap.plugin_id == VCPKG_PLUGIN_ID
+                    || snap.plugin_id == WINGET_PLUGIN_ID;
                 PluginRuntimeInfo {
                     plugin_id: snap.plugin_id,
                     name: snap.name,
@@ -548,6 +600,10 @@ impl PackageQueryExecutor for DesktopPackagesExecutor {
         let vcpkg_cfg = configs.get(VCPKG_PLUGIN_ID).cloned().unwrap_or_default();
         self.vcpkg_plugin
             .update_runtime_config(vcpkg_cfg.proxy, vcpkg_cfg.custom_dirs);
+
+        let winget_cfg = configs.get(WINGET_PLUGIN_ID).cloned().unwrap_or_default();
+        self.winget_plugin
+            .update_runtime_config(winget_cfg.proxy, winget_cfg.custom_dirs);
 
         let snapshots = self.host.plugin_snapshots();
         for snap in snapshots {

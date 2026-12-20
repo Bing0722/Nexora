@@ -17,9 +17,9 @@ use gpui_kit::{
 };
 use nexora_core::{
     Command, Commands, Event, Job, PACKAGE_PROVIDER_CARGO, PACKAGE_PROVIDER_NPM,
-    PACKAGE_PROVIDER_PNPM, PACKAGE_PROVIDER_VCPKG, PackageHostEvent, PackageQueryResult,
-    PackagesHost, Page, Preferences, Receipt, Receiver, Release, ThemePreset, Updates,
-    validate_proxy_url,
+    PACKAGE_PROVIDER_PNPM, PACKAGE_PROVIDER_VCPKG, PACKAGE_PROVIDER_WINGET, PackageHostEvent,
+    PackageQueryResult, PackagesHost, Page, Preferences, Receipt, Receiver, Release, ThemePreset,
+    Updates, validate_proxy_url,
 };
 use settings::SettingsSection;
 use std::{
@@ -426,6 +426,11 @@ impl Workstation {
                             window,
                             cx,
                         );
+                        self.send(
+                            Command::Run(Job::LoadPackageSnapshot(PACKAGE_PROVIDER_WINGET)),
+                            window,
+                            cx,
+                        );
                         let pkg_mgr_enabled =
                             self.prefs.is_plugin_enabled("nexora.package-manager");
                         if pkg_mgr_enabled
@@ -467,6 +472,17 @@ impl Workstation {
                         {
                             self.refresh_provider_packages(
                                 schema_view::PackageProviderId::Vcpkg,
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                        if pkg_mgr_enabled
+                            && self.prefs.is_plugin_enabled("nexora.provider-winget")
+                            && !self.packages.winget.has_live_scanned
+                        {
+                            self.refresh_provider_packages(
+                                schema_view::PackageProviderId::Winget,
                                 false,
                                 window,
                                 cx,

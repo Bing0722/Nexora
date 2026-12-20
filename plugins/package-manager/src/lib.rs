@@ -1,6 +1,6 @@
 //! Nexora 软件包管理业务插件（`nexora.package-manager`）。
 //!
-//! 仅通过宿主路由调用 `provider.npm.*` / `provider.pnpm.*` / `provider.cargo.*` / `provider.vcpkg.*`，不直接链接任何 Provider 实现。
+//! 仅通过宿主路由调用 `provider.npm.*` / `provider.pnpm.*` / `provider.cargo.*` / `provider.vcpkg.*` / `provider.winget.*`，不直接链接任何 Provider 实现。
 
 use nexora_sdk::nexora_protocol::{
     PROTOCOL_VERSION, RpcError, ServiceDescriptor, ServiceInvokeParams, UI_SCHEMA_VERSION,
@@ -46,6 +46,7 @@ impl PluginHandler for PackageManagerPlugin {
                         "provider.pnpm.list".to_owned(),
                         "provider.cargo.list".to_owned(),
                         "provider.vcpkg.list".to_owned(),
+                        "provider.winget.list".to_owned(),
                     ],
                 },
                 ServiceDescriptor {
@@ -56,6 +57,7 @@ impl PluginHandler for PackageManagerPlugin {
                         "provider.pnpm.outdated".to_owned(),
                         "provider.cargo.outdated".to_owned(),
                         "provider.vcpkg.outdated".to_owned(),
+                        "provider.winget.outdated".to_owned(),
                     ],
                 },
                 ServiceDescriptor {
@@ -66,6 +68,7 @@ impl PluginHandler for PackageManagerPlugin {
                         "provider.pnpm.install".to_owned(),
                         "provider.cargo.install".to_owned(),
                         "provider.vcpkg.install".to_owned(),
+                        "provider.winget.install".to_owned(),
                     ],
                 },
                 ServiceDescriptor {
@@ -76,6 +79,7 @@ impl PluginHandler for PackageManagerPlugin {
                         "provider.pnpm.uninstall".to_owned(),
                         "provider.cargo.uninstall".to_owned(),
                         "provider.vcpkg.uninstall".to_owned(),
+                        "provider.winget.uninstall".to_owned(),
                     ],
                 },
                 ServiceDescriptor {
@@ -86,6 +90,7 @@ impl PluginHandler for PackageManagerPlugin {
                         "provider.pnpm.upgrade".to_owned(),
                         "provider.cargo.upgrade".to_owned(),
                         "provider.vcpkg.upgrade".to_owned(),
+                        "provider.winget.upgrade".to_owned(),
                     ],
                 },
             ],
@@ -122,6 +127,7 @@ impl PluginHandler for PackageManagerPlugin {
             "pnpm" => "provider.pnpm",
             "cargo" => "provider.cargo",
             "vcpkg" => "provider.vcpkg",
+            "winget" => "provider.winget",
             _ => {
                 return Err(RpcError::invalid_params(
                     format!("不支持的软件包提供者：{provider}"),
