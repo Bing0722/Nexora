@@ -480,6 +480,10 @@ pub const fn pkg_menu_open_location(english: bool) -> &'static str {
     tr(english, "打开位置", "Open location")
 }
 
+pub const fn pkg_copy_path_tooltip(english: bool) -> &'static str {
+    tr(english, "复制路径", "Copy path")
+}
+
 pub const fn pkg_detail_sheet_title(english: bool) -> &'static str {
     tr(english, "软件包详情", "Package details")
 }

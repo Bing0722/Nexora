@@ -9,6 +9,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Icon, Sizable, WindowExt,
         button::{Button, ButtonVariants},
+        clipboard::Clipboard,
         h_flex,
         input::{Input, InputEvent, InputState},
         link::Link,
@@ -812,6 +813,7 @@ impl Workstation {
         let has_upgrade = latest_ver.is_some();
 
         let view = cx.weak_entity();
+        let copy_row_id = row_id;
         window.open_sheet(cx, move |sheet, _w, cx| {
             let t = cx.theme();
             let view_open = view.clone();
@@ -938,18 +940,27 @@ impl Workstation {
                         .when_some(npm_bin.clone(), |col, bin| {
                             col.child(detail_section(
                                 copy::pkg_npm_path_label(en),
-                                detail_path_box(bin, cx),
+                                detail_path_box(
+                                    SharedString::from(format!("sheet-copy-npm-{copy_row_id}")),
+                                    bin.clone(),
+                                    Some(bin),
+                                    en,
+                                    cx,
+                                ),
                                 cx,
                             ))
                         })
                         .child(detail_section(
                             copy::pkg_detail_install_path(en),
                             detail_path_box(
+                                SharedString::from(format!("sheet-copy-install-{copy_row_id}")),
                                 if install_path.is_empty() {
                                     copy::unknown_value(en).to_owned()
                                 } else {
                                     install_path.clone()
                                 },
+                                (!install_path.is_empty()).then(|| install_path.clone()),
+                                en,
                                 cx,
                             ),
                             cx,
@@ -1067,18 +1078,43 @@ fn detail_section(label: &'static str, content: AnyElement, cx: &App) -> Div {
         .child(content)
 }
 
-fn detail_path_box(value: String, cx: &App) -> AnyElement {
+fn detail_path_box(
+    id: SharedString,
+    display: String,
+    copy_value: Option<String>,
+    en: bool,
+    cx: &App,
+) -> AnyElement {
     let t = cx.theme();
-    div()
+    h_flex()
+        .items_start()
+        .justify_between()
+        .gap_2()
         .px_3()
         .py_2()
         .rounded(t.radius)
         .bg(t.secondary.opacity(0.55))
         .border_1()
         .border_color(t.border)
-        .font_family(t.mono_font_family.clone())
-        .text_xs()
-        .text_color(t.foreground)
-        .child(value)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(t.mono_font_family.clone())
+                .text_xs()
+                .text_color(t.foreground)
+                .child(display),
+        )
+        .when_some(copy_value, |row, val| {
+            row.child(
+                div().flex_none().child(
+                    Clipboard::new(id)
+                        .xsmall()
+                        .value(val)
+                        .accessibility_label(copy::pkg_copy_path_tooltip(en))
+                        .tooltip(copy::pkg_copy_path_tooltip(en)),
+                ),
+            )
+        })
         .into_any_element()
 }

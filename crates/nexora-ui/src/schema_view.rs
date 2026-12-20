@@ -13,6 +13,7 @@ use gpui_kit::{
         ActiveTheme, Disableable, Icon, Sizable, Size as ComponentSize,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
+        clipboard::Clipboard,
         h_flex,
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
@@ -2483,8 +2484,8 @@ fn render_popover_env_card(
     let t = cx.theme();
     let badge = env_badge_label(inst, en);
     let dir = inst.global_node_modules.clone();
-    let npm_text = inst
-        .npm_bin
+    let npm_copy = inst.npm_bin.clone();
+    let npm_text = npm_copy
         .clone()
         .unwrap_or_else(|| copy::unknown_value(en).to_owned());
     let node_text = inst.node_bin.clone();
@@ -2539,32 +2540,71 @@ fn render_popover_env_card(
                         }),
                 ),
         )
-        .child(popover_path_row(copy::pkg_npm_path_label(en), npm_text, cx))
+        .child(popover_path_row(
+            SharedString::from(format!("popover-copy-npm-{}", inst.id)),
+            copy::pkg_npm_path_label(en),
+            npm_text,
+            npm_copy,
+            en,
+            cx,
+        ))
         .when_some(node_text, |col, node_bin| {
             col.child(popover_path_row(
+                SharedString::from(format!("popover-copy-node-{}", inst.id)),
                 copy::pkg_node_path_label(en),
-                node_bin,
+                node_bin.clone(),
+                Some(node_bin),
+                en,
                 cx,
             ))
         })
         .child(popover_path_row(
+            SharedString::from(format!("popover-copy-prefix-{}", inst.id)),
             copy::pkg_prefix_path_label(en),
-            prefix_text,
+            prefix_text.clone(),
+            Some(prefix_text),
+            en,
             cx,
         ))
 }
 
-fn popover_path_row(label: &'static str, value: String, cx: &App) -> Div {
+fn popover_path_row(
+    id: SharedString,
+    label: &'static str,
+    display: String,
+    copy_value: Option<String>,
+    en: bool,
+    cx: &App,
+) -> Div {
     let t = cx.theme();
     v_flex()
         .gap_0p5()
         .child(div().text_xs().text_color(t.muted_foreground).child(label))
         .child(
-            div()
-                .font_family(t.mono_font_family.clone())
-                .text_xs()
-                .text_color(t.foreground)
-                .child(value),
+            h_flex()
+                .items_start()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(t.mono_font_family.clone())
+                        .text_xs()
+                        .text_color(t.foreground)
+                        .child(display),
+                )
+                .when_some(copy_value, |row, val| {
+                    row.child(
+                        div().flex_none().child(
+                            Clipboard::new(id)
+                                .xsmall()
+                                .value(val)
+                                .accessibility_label(copy::pkg_copy_path_tooltip(en))
+                                .tooltip(copy::pkg_copy_path_tooltip(en)),
+                        ),
+                    )
+                }),
         )
 }
 
