@@ -6,3 +6,5 @@ publish.workspace = true
 
 [dependencies]
 nexora-ui.workspace = true
+nexora-core.workspace = true
+nexora-storage.workspace = true

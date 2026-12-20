@@ -4,7 +4,7 @@ members = ["apps/desktop", "crates/nexora-ui", "crates/nexora-core", "crates/nex
 default-members = ["apps/desktop"]
 
 [workspace.package]
-version = "0.1.20"
+version = "0.1.21"
 edition = "2024"
 publish = false
 
@@ -14,3 +14,4 @@ nexora-ui = { path = "crates/nexora-ui" }
 async-channel = "2.5"
 nexora-core = { path = "crates/nexora-core" }
 toml = "1.2.3"
+nexora-storage = { path = "crates/nexora-storage" }

@@ -4,9 +4,13 @@
 
 Nexora 计划把软件包、环境变量和运行时的查询放进同一工作空间。第一条目标路径是查明全局 npm 包来自哪个 Node.js 环境。
 
-当前可运行的是 Windows 原生主窗口。使用 Rust 2024 和 GPUI Kit 1.0.0，默认客户区 960 × 640，最小 480 × 320。支持 Alt+F4 退出。目前没有插件加载、软件包扫描或系统环境修改功能。
+## 轻量版
 
-## 快速启动
+Windows x64 下将 Nexora.exe 放到可写文件夹，双击即可运行。无安装步骤，不修改 PATH，不注册自启动。首次启动在 EXE 旁创建 settings.toml 和 logs/nexora.log。关闭程序后复制整个文件夹即可迁移，更新时仅替换 EXE。目录不可写时界面会提示，应用不转存到 AppData。
+
+左侧切换概览、后台任务和运行日志，底部设置支持浅色、深色、简体中文和英文。Ctrl+1 到 Ctrl+4 可依次切页，Alt+F4 退出。点击“检查便携目录”可核对配置和文件读写，在任务和日志页查看结果。当前未接入独立插件或真实软件包扫描。
+
+## 从源码启动
 
 准备 Windows x64、Rust stable MSVC、Visual Studio C++ 构建工具和 Windows SDK。在仓库根目录运行以下命令。
 
@@ -14,7 +18,7 @@ Nexora 计划把软件包、环境变量和运行时的查询放进同一工作�
 cargo run --locked
 ```
 
-根工作区默认启动 apps/desktop，窗口实现位于 crates/nexora-ui。其他目录为后续扩展预留。
+根工作区默认启动 apps/desktop。nexora-ui 使用 GPUI Kit 1.0.0，nexora-core 管理内置模块与任务，nexora-storage 负责同目录持久化。用 cargo build --release --locked 构建，分发时只需复制 target/release/nexora.exe，不要附带开发机的偏好和日志。
 
 ## 参与开发
 
