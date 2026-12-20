@@ -4197,7 +4197,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexora"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "nexora-core",
  "nexora-storage",
@@ -4206,7 +4206,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-core"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "async-channel",
  "crc32fast",
@@ -4221,7 +4221,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-protocol"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "semver",
  "serde",
@@ -4229,8 +4229,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexora-runtime"
+version = "0.1.26"
+dependencies = [
+ "nexora-protocol",
+]
+
+[[package]]
+name = "nexora-runtime-process"
+version = "0.1.26"
+dependencies = [
+ "nexora-protocol",
+ "nexora-runtime",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "nexora-sdk"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "nexora-protocol",
  "serde",
@@ -4239,7 +4257,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-storage"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "nexora-core",
  "toml 1.2.3+spec-1.1.0",
@@ -4247,7 +4265,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-ui"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "gpui-kit",
  "nexora-core",
@@ -4905,6 +4923,18 @@ checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
 dependencies = [
  "futures-core",
  "pin-project-lite",
+]
+
+[[package]]
+name = "package-sample-plugin"
+version = "0.1.26"
+dependencies = [
+ "nexora-protocol",
+ "nexora-runtime",
+ "nexora-runtime-process",
+ "nexora-sdk",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
