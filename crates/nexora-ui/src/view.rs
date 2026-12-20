@@ -98,6 +98,7 @@ impl LogFilter {
 fn page_icon(page: Page) -> Glyph {
     match page {
         Page::Overview => Glyph::LayoutDashboard,
+        Page::Packages => Glyph::Package,
         Page::Tasks => Glyph::ListChecks,
         Page::Logs => Glyph::ScrollText,
         Page::Settings => Glyph::Settings,
@@ -107,8 +108,9 @@ fn page_icon(page: Page) -> Glyph {
 fn page_index(page: Page) -> usize {
     match page {
         Page::Overview => 0,
-        Page::Tasks => 1,
-        Page::Logs => 2,
+        Page::Packages => 1,
+        Page::Tasks => 2,
+        Page::Logs => 3,
         Page::Settings => 0,
     }
 }
@@ -843,7 +845,7 @@ impl Workstation {
                     .gap_2()
                     .border_t_1()
                     .border_color(t.border.opacity(0.6))
-                    .children(["Ctrl+, / Ctrl+4", "Ctrl+B", "F5"].into_iter().map(|key| {
+                    .children(["Ctrl+,", "Ctrl+B", "F5"].into_iter().map(|key| {
                         h_flex()
                             .justify_between()
                             .items_center()
@@ -1225,6 +1227,7 @@ impl Render for Workstation {
 
         let content = match self.page {
             Page::Overview => self.overview_page(narrow, cx),
+            Page::Packages => self.packages_page(cx),
             Page::Tasks => self.tasks_page(cx),
             Page::Logs => self.logs_page(cx),
             Page::Settings => self.overview_page(narrow, cx),
@@ -1237,6 +1240,36 @@ impl Render for Workstation {
             |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 6.0)),
         );
 
+        let is_table_page = self.page == Page::Packages;
+        let stage_body = v_flex()
+            .id(SharedString::from(format!("stage-{}", self.page.id())))
+            .flex_1()
+            .min_h_0()
+            .p_6()
+            .gap_4()
+            .when(self.rejected, |col| {
+                col.child(kit::StatusBanner::new(
+                    kit::Tone::Warning,
+                    Glyph::CircleAlert,
+                    copy::err_rejected(en),
+                ))
+            })
+            .when(self.settings_error, |col| {
+                col.child(kit::StatusBanner::new(
+                    kit::Tone::Danger,
+                    Glyph::CircleAlert,
+                    copy::err_settings_session_only(en),
+                ))
+            })
+            .when(self.log_error, |col| {
+                col.child(kit::StatusBanner::new(
+                    kit::Tone::Warning,
+                    Glyph::CircleAlert,
+                    copy::err_log_write(en),
+                ))
+            })
+            .child(animated_content);
+
         let stage = kit::stage_surface(cx)
             .flex_1()
             .min_w_0()
@@ -1244,37 +1277,11 @@ impl Render for Workstation {
             .mr_2()
             .mb_2()
             .mt_1()
-            .child(
-                v_flex()
-                    .id(SharedString::from(format!("stage-{}", self.page.id())))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .p_6()
-                    .gap_4()
-                    .when(self.rejected, |col| {
-                        col.child(kit::StatusBanner::new(
-                            kit::Tone::Warning,
-                            Glyph::CircleAlert,
-                            copy::err_rejected(en),
-                        ))
-                    })
-                    .when(self.settings_error, |col| {
-                        col.child(kit::StatusBanner::new(
-                            kit::Tone::Danger,
-                            Glyph::CircleAlert,
-                            copy::err_settings_session_only(en),
-                        ))
-                    })
-                    .when(self.log_error, |col| {
-                        col.child(kit::StatusBanner::new(
-                            kit::Tone::Warning,
-                            Glyph::CircleAlert,
-                            copy::err_log_write(en),
-                        ))
-                    })
-                    .child(animated_content),
-            );
+            .child(if is_table_page {
+                stage_body.into_any_element()
+            } else {
+                stage_body.overflow_y_scrollbar().into_any_element()
+            });
 
         v_flex()
             .relative()
@@ -1287,6 +1294,9 @@ impl Render for Workstation {
             .text_sm()
             .on_action(cx.listener(|this, _: &super::OpenOverview, w, cx| {
                 this.send(Command::Open(Page::Overview), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &super::OpenPackages, w, cx| {
+                this.send(Command::Open(Page::Packages), w, cx);
             }))
             .on_action(cx.listener(|this, _: &super::OpenTasks, w, cx| {
                 this.send(Command::Open(Page::Tasks), w, cx);

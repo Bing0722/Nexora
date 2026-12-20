@@ -13,6 +13,7 @@ pub const fn tr(english: bool, zh: &'static str, en: &'static str) -> &'static s
 pub const fn page_title(page: Page, english: bool) -> &'static str {
     match page {
         Page::Overview => tr(english, "概览", "Overview"),
+        Page::Packages => tr(english, "软件包", "Packages"),
         Page::Tasks => tr(english, "后台任务", "Tasks"),
         Page::Logs => tr(english, "运行日志", "Logs"),
         Page::Settings => tr(english, "设置…", "Settings…"),
@@ -28,6 +29,7 @@ pub const fn job_label(job: Job, english: bool) -> &'static str {
         Job::Load => tr(english, "加载工作站配置", "Load preferences"),
         Job::Check => tr(english, "检查便携目录", "Check portable folder"),
         Job::Save(_) => tr(english, "保存偏好设置", "Save preferences"),
+        Job::LoadViewSchema(_) => tr(english, "刷新软件包视图", "Reload packages view"),
     }
 }
 
@@ -36,6 +38,7 @@ pub const fn job_code(job: Job) -> &'static str {
         Job::Load => "settings.load",
         Job::Check => "portable.check",
         Job::Save(_) => "settings.save",
+        Job::LoadViewSchema(_) => "view.schema.load",
     }
 }
 
@@ -103,6 +106,82 @@ pub const fn backdrop_desc(backdrop: BackdropStyle, english: bool) -> &'static s
 
 pub const fn workspace_group(english: bool) -> &'static str {
     tr(english, "工作区", "Workspace")
+}
+
+pub const fn unknown_value(english: bool) -> &'static str {
+    tr(english, "未知", "Unknown")
+}
+
+pub const fn schema_source_builtin(english: bool) -> &'static str {
+    tr(english, "内置示例 Schema", "Built-in sample schema")
+}
+
+pub const fn schema_source_file(english: bool) -> &'static str {
+    tr(english, "views/packages.json", "views/packages.json")
+}
+
+pub const fn packages_preview_note(english: bool) -> &'static str {
+    tr(
+        english,
+        "动态表格预览：编辑程序目录下 views/packages.json 并点击刷新即可变更列定义，当前展示两行固定示例数据。",
+        "Dynamic table preview: edit views/packages.json beside the executable and refresh to change columns. Currently showing two fixed sample rows.",
+    )
+}
+
+pub const fn schema_invalid_title(english: bool) -> &'static str {
+    tr(
+        english,
+        "视图 Schema 校验失败（已隔离）",
+        "View schema invalid (isolated)",
+    )
+}
+
+pub const fn schema_error_path(english: bool) -> &'static str {
+    tr(english, "字段路径", "Field path")
+}
+
+pub const fn schema_reload(english: bool) -> &'static str {
+    tr(english, "重新加载 Schema", "Reload schema")
+}
+
+pub const fn schema_io_error(english: bool) -> &'static str {
+    tr(
+        english,
+        "无法读取 views/packages.json，已保留上次有效快照",
+        "Could not read views/packages.json; keeping last valid snapshot",
+    )
+}
+
+pub const fn runtime_unavailable_warning(english: bool) -> &'static str {
+    tr(
+        english,
+        "运行时服务不可用，归属列暂显示未知。",
+        "Runtime service unavailable; ownership column shows Unknown.",
+    )
+}
+
+pub const fn schema_partial_warning(english: bool) -> &'static str {
+    tr(
+        english,
+        "部分来源暂不可用，缺失字段显示未知。",
+        "Some sources are unavailable; missing fields show Unknown.",
+    )
+}
+
+pub const fn runtime_field(english: bool) -> &'static str {
+    tr(english, "运行时", "Runtime")
+}
+
+pub fn schema_columns_count(count: usize, english: bool) -> String {
+    if english {
+        format!("{count} columns")
+    } else {
+        format!("{count} 列")
+    }
+}
+
+pub const fn schema_reloaded_ok(english: bool) -> &'static str {
+    tr(english, "视图 Schema 已刷新。", "View schema reloaded.")
 }
 
 pub const fn portable_edition(english: bool) -> &'static str {
@@ -356,9 +435,10 @@ pub const fn logs_spec(english: bool) -> &'static str {
 pub fn shortcut_desc(english: bool, key: &str) -> &'static str {
     match key {
         "Ctrl+1" => tr(english, "切换到概览", "Go to Overview"),
-        "Ctrl+2" => tr(english, "切换到后台任务", "Go to Tasks"),
-        "Ctrl+3" => tr(english, "切换到运行日志", "Go to Logs"),
-        "Ctrl+, / Ctrl+4" => tr(english, "打开设置弹窗", "Open Settings dialog"),
+        "Ctrl+2" => tr(english, "切换到软件包", "Go to Packages"),
+        "Ctrl+3" => tr(english, "切换到后台任务", "Go to Tasks"),
+        "Ctrl+4" => tr(english, "切换到运行日志", "Go to Logs"),
+        "Ctrl+," => tr(english, "打开设置弹窗", "Open Settings dialog"),
         "Ctrl+B" => tr(english, "展开或收起左侧导航栏", "Toggle sidebar"),
         "F5" => tr(english, "检查便携目录", "Check portable folder"),
         "Esc" => tr(

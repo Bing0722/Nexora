@@ -11,6 +11,7 @@ pub use updater::{PendingInstall, UpdateFailure, cleanup_stale_updates};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Overview,
+    Packages,
     Tasks,
     Logs,
     Settings,
@@ -20,6 +21,7 @@ impl Page {
     pub fn id(self) -> &'static str {
         match self {
             Self::Overview => "overview",
+            Self::Packages => "packages",
             Self::Tasks => "tasks",
             Self::Logs => "logs",
             Self::Settings => "settings",
@@ -227,6 +229,8 @@ pub enum Job {
     Load,
     Save(Preferences),
     Check,
+    /// 按指定视图代次号加载便携目录 `./views/packages.json` 声明式视图。
+    LoadViewSchema(u64),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -258,6 +262,14 @@ pub enum Event {
         result: io::Result<Preferences>,
         logged: bool,
     },
+    /// 声明式视图 JSON 读取完成回执（携代次号供 UI 丢弃过期结果）。
+    ViewSchemaLoaded {
+        id: u64,
+        generation: u64,
+        at: SystemTime,
+        raw_json: io::Result<Option<String>>,
+        logged: bool,
+    },
 }
 
 pub trait Storage: Send + 'static {
@@ -266,6 +278,10 @@ pub trait Storage: Send + 'static {
     fn check(&mut self) -> io::Result<()>;
     /// 仅接收类型化事件，禁止把磁盘路径或设置内容写入日志。
     fn record(&mut self, at: SystemTime, job: Job, success: bool) -> io::Result<()>;
+    /// 读取便携根目录 `views/<view_id>.json` 声明式视图；不存在时返回 `Ok(None)`。
+    fn load_view_schema(&mut self, _view_id: &str) -> io::Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub struct Commands {
@@ -329,10 +345,24 @@ pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>
             let mut current = Preferences::default();
             while let Ok((id, job)) = jobs.recv_blocking() {
                 let _ = output.send_blocking(Event::Started(id, job));
+                if let Job::LoadViewSchema(generation) = job {
+                    let raw_json = storage.load_view_schema("packages");
+                    let at = SystemTime::now();
+                    let logged = storage.record(at, job, raw_json.is_ok()).is_ok();
+                    let _ = output.send_blocking(Event::ViewSchemaLoaded {
+                        id,
+                        generation,
+                        at,
+                        raw_json,
+                        logged,
+                    });
+                    continue;
+                }
                 let result = match job {
                     Job::Load => storage.load(),
                     Job::Save(p) => storage.save(p).map(|_| p),
                     Job::Check => storage.check().map(|_| current),
+                    Job::LoadViewSchema(_) => unreachable!(),
                 };
                 if let Ok(p) = result.as_ref() {
                     current = *p;
@@ -353,7 +383,13 @@ pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>
         queue: queue.clone(),
         next: 1,
     };
-    for page in [Page::Overview, Page::Tasks, Page::Logs, Page::Settings] {
+    for page in [
+        Page::Overview,
+        Page::Packages,
+        Page::Tasks,
+        Page::Logs,
+        Page::Settings,
+    ] {
         commands.register(page);
     }
     Ok((

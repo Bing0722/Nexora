@@ -955,13 +955,7 @@ impl Workstation {
         let t = cx.theme();
         let en = self.prefs.english;
         let shortcuts = [
-            "Ctrl+1",
-            "Ctrl+2",
-            "Ctrl+3",
-            "Ctrl+, / Ctrl+4",
-            "Ctrl+B",
-            "F5",
-            "Esc",
+            "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+,", "Ctrl+B", "F5", "Esc",
         ];
 
         kit::surface_card(cx)

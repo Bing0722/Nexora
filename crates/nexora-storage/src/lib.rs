@@ -211,9 +211,37 @@ impl Storage for Portable {
             Job::Load => "settings.load",
             Job::Save(_) => "settings.save",
             Job::Check => "portable.check",
+            Job::LoadViewSchema(_) => "view.schema.load",
         };
         let status = if success { "ok" } else { "failed" };
         writeln!(out, "{ms} {op} {status}")
+    }
+    fn load_view_schema(&mut self, view_id: &str) -> io::Result<Option<String>> {
+        // 严格限定视图标识字符集，杜绝路径穿越或逃离便携根目录。
+        if view_id.is_empty()
+            || !view_id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            return Err(invalid());
+        }
+        let dir = self.root.join("views");
+        local(&dir)?;
+        let path = dir.join(format!("{view_id}.json"));
+        local(&path)?;
+        let meta = match path.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if !meta.is_file() || meta.len() > 1024 * 1024 {
+            return Err(invalid());
+        }
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -339,5 +367,23 @@ mod tests {
         store.record(UNIX_EPOCH, Job::Check, true).unwrap();
         assert!(store.root.join("logs/nexora.1.log").exists());
         assert_eq!(fs::read_to_string(path).unwrap(), "0 portable.check ok\n");
+    }
+
+    #[test]
+    fn load_view_schema_handles_absent_valid_and_traversal_ids() {
+        let store = &mut Fixture::new("view-schema").0;
+        assert_eq!(store.load_view_schema("packages").unwrap(), None);
+        assert!(store.load_view_schema("../settings").is_err());
+        assert!(store.load_view_schema("Packages").is_err());
+        assert!(store.load_view_schema("").is_err());
+
+        let views_dir = store.root.join("views");
+        fs::create_dir(&views_dir).unwrap();
+        let schema = r#"{"type":"page","title":"测试","children":[]}"#;
+        fs::write(views_dir.join("packages.json"), schema).unwrap();
+        assert_eq!(
+            store.load_view_schema("packages").unwrap().as_deref(),
+            Some(schema)
+        );
     }
 }

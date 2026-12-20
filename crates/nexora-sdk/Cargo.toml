@@ -6,5 +6,6 @@ publish.workspace = true
 
 [dependencies]
 nexora-protocol.workspace = true
+nexora-ui-schema.workspace = true
 serde.workspace = true
 serde_json.workspace = true

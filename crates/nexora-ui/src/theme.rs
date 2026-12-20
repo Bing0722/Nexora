@@ -1017,6 +1017,27 @@ pub fn compile_for_backdrop(seeds: Seeds, backdrop: BackdropStyle) -> (ThemeColo
     c.scrollbar_thumb = scroll_thumb_rgb.to_hsla();
     c.scrollbar_thumb_hover = scroll_hover_rgb.to_hsla();
 
+    c.table = gpui_kit::transparent_black();
+    c.table_head = control_rgb.with_alpha(if has_ambient_glow(backdrop) {
+        if light { 0.55 } else { 0.45 }
+    } else {
+        1.0
+    });
+    c.table_head_foreground = c.muted_foreground;
+    c.table_row_border = card_border_rgb.to_hsla();
+    c.table_even = s.overlay.with_alpha(if light { 0.025 } else { 0.03 });
+    c.table_hover = hover_rgb.with_alpha(if has_ambient_glow(backdrop) {
+        0.55
+    } else {
+        1.0
+    });
+    c.table_active = selected_rgb.with_alpha(if has_ambient_glow(backdrop) {
+        0.72
+    } else {
+        1.0
+    });
+    c.table_active_border = seeds.accent.to_hsla();
+
     c.chart_1 = seeds.chart.to_hsla();
     c.chart_2 = seeds.accent.to_hsla();
     c.progress_bar = seeds.chart.to_hsla();

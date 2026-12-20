@@ -7,3 +7,5 @@ publish.workspace = true
 [dependencies]
 gpui-kit.workspace = true
 nexora-core.workspace = true
+nexora-ui-schema.workspace = true
+serde_json.workspace = true

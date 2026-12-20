@@ -1,6 +1,7 @@
 //! GPUI 实体只持有页面与会话快照。入口负责后台 IO 与更新线程的生命周期。
 mod copy;
 mod kit;
+mod schema_view;
 mod settings;
 mod theme;
 mod toast;
@@ -27,6 +28,7 @@ gpui_kit::actions!(
     nexora,
     [
         OpenOverview,
+        OpenPackages,
         OpenTasks,
         OpenLogs,
         OpenSettings,
@@ -46,9 +48,9 @@ pub fn run(
         component::set_locale("zh-CN");
         cx.bind_keys([
             KeyBinding::new("ctrl-1", OpenOverview, Some("Nexora")),
-            KeyBinding::new("ctrl-2", OpenTasks, Some("Nexora")),
-            KeyBinding::new("ctrl-3", OpenLogs, Some("Nexora")),
-            KeyBinding::new("ctrl-4", OpenSettings, Some("Nexora")),
+            KeyBinding::new("ctrl-2", OpenPackages, Some("Nexora")),
+            KeyBinding::new("ctrl-3", OpenTasks, Some("Nexora")),
+            KeyBinding::new("ctrl-4", OpenLogs, Some("Nexora")),
             KeyBinding::new("ctrl-,", OpenSettings, Some("Nexora")),
             KeyBinding::new("ctrl-b", ToggleSidebar, Some("Nexora")),
             KeyBinding::new("f5", CheckPortable, Some("Nexora")),
@@ -103,6 +105,7 @@ struct Workstation {
     nav_anim: TransitionState<f32>,
     task_filter: TaskFilter,
     log_filter: LogFilter,
+    packages: schema_view::PackagesSchemaState,
     ready: bool,
     saving: Option<u64>,
     checking: Option<u64>,
@@ -163,6 +166,7 @@ impl Workstation {
         })
         .detach();
         let initial_release = updates.snapshot();
+        let packages = schema_view::PackagesSchemaState::new(window, cx);
         let mut this = Self {
             commands,
             updates,
@@ -178,6 +182,7 @@ impl Workstation {
             nav_anim: TransitionState::default(),
             task_filter: TaskFilter::default(),
             log_filter: LogFilter::default(),
+            packages,
             ready: false,
             saving: None,
             checking: None,
@@ -251,6 +256,9 @@ impl Workstation {
         if !self.ready || self.prefs == prefs {
             return;
         }
+        if self.prefs.english != prefs.english {
+            self.packages.sync_locale(prefs.english, cx);
+        }
         self.prefs = prefs;
         theme::sync(&self.prefs, window, cx);
         self.send(Command::Run(Job::Save(prefs)), window, cx);
@@ -289,10 +297,14 @@ impl Workstation {
                         if let Ok(p) = &result {
                             // 仅在加载到的偏好与当前默认不同时同步主题，避免启动时多一次整窗闪刷。
                             if *p != self.prefs {
+                                if p.english != self.prefs.english {
+                                    self.packages.sync_locale(p.english, cx);
+                                }
                                 self.prefs = *p;
                                 theme::sync(&self.prefs, window, cx);
                             }
                         }
+                        self.refresh_packages_schema(false, window, cx);
                         if self.prefs.auto_check_updates {
                             self.updates.check(self.prefs.auto_download_updates);
                         }
@@ -338,6 +350,48 @@ impl Workstation {
                     job,
                     time: format!("{:02}:{:02}:{:02}", s / 3600 % 24, s / 60 % 60, s % 60),
                     success: result.is_ok(),
+                    logged,
+                });
+                self.history.truncate(50);
+            }
+            Event::ViewSchemaLoaded {
+                id,
+                generation,
+                at,
+                raw_json,
+                logged,
+            } => {
+                self.active = None;
+                self.log_error = !logged;
+                let en = self.prefs.english;
+                let s = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                let time = format!("{:02}:{:02}:{:02}", s / 3600 % 24, s / 60 % 60, s % 60);
+                let normalized = raw_json.map_err(|err| err.to_string());
+                let applied =
+                    self.packages
+                        .apply_loaded_schema(generation, normalized, time.clone(), en, cx);
+                let success = applied.unwrap_or(true);
+                if self.packages.manual_refresh && applied.is_some() {
+                    self.packages.manual_refresh = false;
+                    let (kind, msg) = if success {
+                        (toast::ToastKind::Success, copy::schema_reloaded_ok(en))
+                    } else {
+                        (toast::ToastKind::Error, copy::schema_invalid_title(en))
+                    };
+                    toast::push(
+                        window,
+                        cx,
+                        kind,
+                        self.prefs.toast_placement,
+                        copy::page_title(Page::Packages, en),
+                        msg,
+                    );
+                }
+                self.history.push_front(Entry {
+                    id,
+                    job: Job::LoadViewSchema(generation),
+                    time,
+                    success,
                     logged,
                 });
                 self.history.truncate(50);

@@ -8,6 +8,7 @@ mod session;
 mod types;
 
 pub use nexora_protocol;
+pub use nexora_ui_schema;
 pub use session::{PluginContext, run_session};
 pub use types::{
     CancelToken, DiagnosticEvent, DiagnosticLevel, DiagnosticSink, NoopDiagnosticSink,
