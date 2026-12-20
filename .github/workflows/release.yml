@@ -1,0 +1,50 @@
+name: Release Nexora Lite
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  lite:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify annotated version tag
+        shell: pwsh
+        run: |
+          . ./scripts/common.ps1
+          $version = (Get-Content VERSION -Raw).Trim()
+          Assert-Version $version
+          $ref = "refs/tags/v$version"
+          if ((Invoke-GitChecked cat-file -t $ref) -ne 'tag' -or
+              (Invoke-GitChecked rev-parse "$ref^{}") -ne $env:GITHUB_SHA) {
+              throw "Expected annotated $ref on $env:GITHUB_SHA"
+          }
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/release
+          key: nexora-msvc-x64-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: nexora-msvc-x64-
+      - name: Build Windows x64
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup default stable-x86_64-pc-windows-msvc
+          cargo build --release --locked -p nexora
+      - name: Verify ZIP and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: ./scripts/package-lite.ps1 -Publish
