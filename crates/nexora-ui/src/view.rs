@@ -21,6 +21,7 @@ use gpui_kit::{
     *,
 };
 use nexora_core::{BackdropStyle, Command, Job, Page, Preferences, ThemePreset};
+use nexora_core::{Level, Release};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,8 +62,9 @@ impl TaskFilter {
 pub(super) enum LogFilter {
     #[default]
     All,
-    Success,
-    Failed,
+    Info,
+    Warning,
+    Error,
     Unlogged,
 }
 
@@ -70,17 +72,19 @@ impl LogFilter {
     fn index(self) -> usize {
         match self {
             Self::All => 0,
-            Self::Success => 1,
-            Self::Failed => 2,
-            Self::Unlogged => 3,
+            Self::Info => 1,
+            Self::Warning => 2,
+            Self::Error => 3,
+            Self::Unlogged => 4,
         }
     }
 
     fn from_index(ix: usize) -> Self {
         match ix {
-            1 => Self::Success,
-            2 => Self::Failed,
-            3 => Self::Unlogged,
+            1 => Self::Info,
+            2 => Self::Warning,
+            3 => Self::Error,
+            4 => Self::Unlogged,
             _ => Self::All,
         }
     }
@@ -88,9 +92,10 @@ impl LogFilter {
     fn matches(self, entry: &Entry) -> bool {
         match self {
             Self::All => true,
-            Self::Success => entry.success,
-            Self::Failed => !entry.success,
-            Self::Unlogged => !entry.logged,
+            Self::Info => entry.job.level(entry.success) == Level::Info,
+            Self::Warning => entry.job.level(entry.success) == Level::Warning,
+            Self::Error => entry.job.level(entry.success) == Level::Error,
+            Self::Unlogged => entry.logged == Some(false),
         }
     }
 }
@@ -118,6 +123,93 @@ fn page_index(page: Page) -> usize {
 }
 
 impl Workstation {
+    /// 直接读取各来源的活动代次，切换页面或来源时不复制执行状态。
+    fn running_tasks(&self) -> Vec<(&'static str, String, String, Option<f32>)> {
+        let en = self.prefs.english;
+        let mut rows = Vec::new();
+        for provider in super::schema_view::PackageProviderId::ALL {
+            let slot = self.packages.provider(provider);
+            if !slot.mutating {
+                continue;
+            }
+            let id = provider.id();
+            if let Some(p) = &slot.progress {
+                let (status, pct) = if p.total > 1 {
+                    let done = p.current.saturating_sub(1);
+                    (
+                        format!("{done}/{}", p.total),
+                        Some(100. * done as f32 / p.total as f32),
+                    )
+                } else {
+                    (copy::running(en).into(), None)
+                };
+                rows.push((
+                    id,
+                    format!("{id} · {} {}", copy::pkg_operation(p.kind, en), p.target),
+                    status,
+                    pct,
+                ));
+            } else {
+                rows.push((id, id.to_string(), copy::pkg_queued(en).into(), None));
+            }
+        }
+        match &self.release {
+            Release::Downloading {
+                info,
+                downloaded,
+                total,
+            } => {
+                let pct = super::update_ui::download_percent(*downloaded, *total);
+                rows.push((
+                    "self-update",
+                    format!("Nexora {}", info.version),
+                    pct.map_or_else(
+                        || copy::update_downloading_label(en).into(),
+                        |p| format!("{p:.0}%"),
+                    ),
+                    pct,
+                ));
+            }
+            Release::Verifying(info) => rows.push((
+                "self-update",
+                format!("Nexora {}", info.version),
+                copy::update_verifying_short(en).into(),
+                None,
+            )),
+            _ => {}
+        }
+        rows
+    }
+    fn progress_rows(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let t = cx.theme();
+        self.running_tasks()
+            .into_iter()
+            .map(|(id, title, status, pct)| {
+                v_flex()
+                    .id(SharedString::from(format!("active-{id}")))
+                    .px_5()
+                    .py_2()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(t.border.opacity(0.6))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().child(title))
+                            .child(div().text_xs().text_color(t.primary).child(status)),
+                    )
+                    .child(
+                        gpui_kit::component::progress::Progress::new(SharedString::from(format!(
+                            "progress-{id}"
+                        )))
+                        .loading(pct.is_none())
+                        .color(t.chart_1)
+                        .value(pct.unwrap_or_default()),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
     fn check_button(&self, id: &'static str, compact: bool, cx: &Context<Self>) -> Button {
         let en = self.prefs.english;
         // 仅当任务持续超过延迟门限时才切换至「检查中…」，消除瞬时本地检查的闪屏抖动。
@@ -454,7 +546,8 @@ impl Workstation {
         let recipe = cx
             .global::<theme::Palette>()
             .surface(theme::SurfaceTier::Sidebar);
-        let task_count = (!self.history.is_empty()).then(|| self.history.len().to_string());
+        let count = self.running_tasks().len();
+        let task_count = (count > 0).then(|| count.to_string());
 
         let toggle_btn = Button::new("sidebar-toggle")
             .ghost()
@@ -684,7 +777,7 @@ impl Workstation {
             kit::MetricCard::new(
                 Glyph::ListChecks,
                 copy::kpi_session_tasks(en),
-                self.history.len().to_string(),
+                (self.tasks.len() + self.running_tasks().len()).to_string(),
             ),
         ];
         let kpi_grid = if narrow {
@@ -730,34 +823,23 @@ impl Workstation {
                             })),
                     ),
             )
-            .when(self.checking_visible, |card| {
-                card.when_some(self.active.clone(), |card, (_, job)| {
+            .children(self.progress_rows(cx))
+            .when(
+                self.tasks.is_empty() && self.running_tasks().is_empty(),
+                |card| {
                     card.child(
-                        h_flex()
-                            .h_11()
+                        div()
                             .px_5()
-                            .gap_3()
+                            .py_6()
                             .border_t_1()
                             .border_color(t.border.opacity(0.6))
-                            .child(Icon::new(Glyph::Activity).small().text_color(t.info))
-                            .child(div().flex_1().child(copy::job_label(&job, en)))
-                            .child(kit::ShimmerHint::new(copy::running(en))),
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(copy::no_records(en)),
                     )
-                })
-            })
-            .when(self.history.is_empty() && !self.checking_visible, |card| {
-                card.child(
-                    div()
-                        .px_5()
-                        .py_6()
-                        .border_t_1()
-                        .border_color(t.border.opacity(0.6))
-                        .text_xs()
-                        .text_color(t.muted_foreground)
-                        .child(copy::no_records(en)),
-                )
-            })
-            .children(self.history.iter().take(5).map(|e| {
+                },
+            )
+            .children(self.tasks.iter().take(5).map(|e| {
                 let (tone, label, icon) = if e.success {
                     (
                         kit::Tone::Success,
@@ -783,7 +865,7 @@ impl Workstation {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(copy::job_label(&e.job, en)),
+                            .child(copy::entry_label(&e.job, en)),
                     )
                     .child(
                         kit::StatusPill::new(("ov-status", e.id), label)
@@ -877,11 +959,11 @@ impl Workstation {
         let t = cx.theme();
         let en = self.prefs.english;
         let mono = t.mono_font_family.clone();
-        let total = self.history.len();
-        let ok_count = self.history.iter().filter(|e| e.success).count();
-        let fail_count = total - ok_count;
+        let total = self.tasks.len() + self.running_tasks().len();
+        let ok_count = self.tasks.iter().filter(|e| e.success).count();
+        let fail_count = self.tasks.len() - ok_count;
         let filtered: Vec<&Entry> = self
-            .history
+            .tasks
             .iter()
             .filter(|e| self.task_filter.matches(e))
             .collect();
@@ -926,25 +1008,21 @@ impl Workstation {
                     ),
             )
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        TabBar::new("tasks-filter")
-                            .segmented()
-                            .small()
-                            .selected_index(self.task_filter.index())
-                            .children([
-                                copy::filter_all(en),
-                                copy::status_success(en),
-                                copy::status_failed(en),
-                            ])
-                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                this.task_filter = TaskFilter::from_index(*ix);
-                                cx.notify();
-                            })),
-                    )
-                    .child(self.check_button("tasks-check", false, cx)),
+                h_flex().gap_2().items_center().child(
+                    TabBar::new("tasks-filter")
+                        .segmented()
+                        .small()
+                        .selected_index(self.task_filter.index())
+                        .children([
+                            copy::filter_all(en),
+                            copy::status_success(en),
+                            copy::status_failed(en),
+                        ])
+                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                            this.task_filter = TaskFilter::from_index(*ix);
+                            cx.notify();
+                        })),
+                ),
             );
 
         let table = kit::surface_card(cx)
@@ -961,62 +1039,42 @@ impl Workstation {
                     .child(div().w(rems(6.5)).child(copy::col_status(en)))
                     .child(div().w(rems(5.5)).text_right().child("UTC")),
             )
-            .when(self.checking_visible, |card| {
-                card.when_some(self.active.clone(), |card, (id, job)| {
+            .when(self.task_filter == TaskFilter::All, |card| {
+                card.children(self.progress_rows(cx))
+            })
+            .when(
+                filtered.is_empty()
+                    && (self.task_filter != TaskFilter::All || self.running_tasks().is_empty()),
+                |card| {
                     card.child(
-                        h_flex()
-                            .h_12()
-                            .px_5()
+                        v_flex()
+                            .py_10()
                             .gap_3()
+                            .items_center()
                             .border_t_1()
                             .border_color(t.border.opacity(0.6))
-                            .child(
-                                div()
-                                    .w(rems(3.5))
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(t.muted_foreground)
-                                    .child(format!("#{id}")),
-                            )
-                            .child(div().flex_1().child(copy::job_label(&job, en)))
-                            .child(
-                                div()
-                                    .w(rems(6.5))
-                                    .child(kit::ShimmerHint::new(copy::running(en))),
-                            )
-                            .child(div().w(rems(5.5)).text_right().text_xs().child("—")),
+                            .child(div().text_xs().text_color(t.muted_foreground).child(
+                                if self.tasks.is_empty() && self.running_tasks().is_empty() {
+                                    copy::no_records(en)
+                                } else {
+                                    copy::no_filtered_records(en)
+                                },
+                            ))
+                            .when(self.task_filter != TaskFilter::All, |col| {
+                                col.child(
+                                    Button::new("tasks-reset-filter")
+                                        .outline()
+                                        .small()
+                                        .label(copy::reset_filter(en))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.task_filter = TaskFilter::All;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
-                })
-            })
-            .when(filtered.is_empty() && !self.checking_visible, |card| {
-                card.child(
-                    v_flex()
-                        .py_10()
-                        .gap_3()
-                        .items_center()
-                        .border_t_1()
-                        .border_color(t.border.opacity(0.6))
-                        .child(div().text_xs().text_color(t.muted_foreground).child(
-                            if self.history.is_empty() {
-                                copy::no_records(en)
-                            } else {
-                                copy::no_filtered_records(en)
-                            },
-                        ))
-                        .when(self.task_filter != TaskFilter::All, |col| {
-                            col.child(
-                                Button::new("tasks-reset-filter")
-                                    .outline()
-                                    .small()
-                                    .label(copy::reset_filter(en))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.task_filter = TaskFilter::All;
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
-                )
-            })
+                },
+            )
             .children(filtered.into_iter().map(|e| {
                 let (tone, label, icon) = if e.success {
                     (
@@ -1047,7 +1105,7 @@ impl Workstation {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(copy::job_label(&e.job, en)),
+                            .child(copy::entry_label(&e.job, en)),
                     )
                     .child(
                         h_flex().w(rems(6.5)).child(
@@ -1097,8 +1155,9 @@ impl Workstation {
                     .selected_index(self.log_filter.index())
                     .children([
                         copy::filter_all(en),
-                        copy::status_success(en),
-                        copy::status_failed(en),
+                        copy::level_label(Level::Info, en),
+                        copy::level_label(Level::Warning, en),
+                        copy::level_label(Level::Error, en),
                         copy::status_unlogged(en),
                     ])
                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
@@ -1118,7 +1177,7 @@ impl Workstation {
                     .text_color(t.muted_foreground)
                     .child(div().w(rems(5.5)).child("UTC"))
                     .child(div().flex_1().child(copy::page_title(Page::Logs, en)))
-                    .child(div().w(rems(6.5)).child(copy::col_status(en)))
+                    .child(div().w(rems(6.5)).child(copy::tr(en, "等级", "Level")))
                     .child(div().w(rems(5.5)).text_right().child(copy::col_file(en))),
             )
             .when(filtered.is_empty(), |card| {
@@ -1151,14 +1210,12 @@ impl Workstation {
                 )
             })
             .children(filtered.into_iter().map(|e| {
-                let (tone, label, icon) = if e.success {
-                    (
-                        kit::Tone::Success,
-                        copy::status_success(en),
-                        Glyph::CircleCheck,
-                    )
-                } else {
-                    (kit::Tone::Danger, copy::status_failed(en), Glyph::CircleX)
+                let level = e.job.level(e.success);
+                let label = copy::level_label(level, en);
+                let (tone, icon) = match level {
+                    Level::Info => (kit::Tone::Info, Glyph::CircleCheck),
+                    Level::Warning => (kit::Tone::Warning, Glyph::CircleAlert),
+                    Level::Error => (kit::Tone::Danger, Glyph::CircleX),
                 };
                 h_flex()
                     .id(("log-row", e.id))
@@ -1182,7 +1239,15 @@ impl Workstation {
                             .font_family(mono.clone())
                             .text_xs()
                             .truncate()
-                            .child(copy::job_code(&e.job)),
+                            .child(if e.sources.is_empty() {
+                                copy::entry_label(&e.job, en)
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    copy::job_label(&e.job, en),
+                                    e.sources.join(", ")
+                                )
+                            }),
                     )
                     .child(
                         h_flex().w(rems(6.5)).child(
@@ -1196,12 +1261,14 @@ impl Workstation {
                             .w(rems(5.5))
                             .text_right()
                             .text_xs()
-                            .text_color(if e.logged {
+                            .text_color(if e.logged != Some(false) {
                                 t.muted_foreground
                             } else {
                                 t.warning
                             })
-                            .child(if e.logged {
+                            .child(if e.logged.is_none() {
+                                "…"
+                            } else if e.logged == Some(true) {
                                 "OK"
                             } else {
                                 copy::status_unlogged(en)
@@ -1338,26 +1405,51 @@ mod tests {
     fn sample(id: u64, success: bool, logged: bool) -> Entry {
         Entry {
             id,
+            sources: vec![],
+            seen: std::time::Instant::now(),
             job: Job::Check,
             time: "12:00:00".into(),
             success,
-            logged,
+            logged: Some(logged),
         }
     }
 
+    #[test]
+    fn snapshot_groups_keep_failures_and_new_scans() {
+        let mut history = std::collections::VecDeque::new();
+        for (id, source, ok) in [
+            (1, "npm", true),
+            (2, "cargo", true),
+            (3, "npm", true),
+            (4, "pnpm", false),
+        ] {
+            let mut entry = sample(id, ok, true);
+            entry.job = Job::SavePackageSnapshot(id);
+            entry.sources.push(source.into());
+            crate::push_snapshot_log(&mut history, entry);
+        }
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[2].sources, ["npm", "cargo"]);
+        assert!(!history[0].success);
+    }
     #[test]
     fn task_and_log_filters_match_expected_entries() {
         let ok = sample(1, true, true);
         let fail = sample(2, false, true);
         let unlogged = sample(3, true, false);
+        let mut warning = sample(4, false, true);
+        warning.job = Job::SavePackageSnapshot(1);
+        assert!(LogFilter::Warning.matches(&warning));
+        assert!(!LogFilter::Error.matches(&warning));
+        assert!(!LogFilter::Warning.matches(&fail));
 
         assert!(TaskFilter::All.matches(&ok) && TaskFilter::All.matches(&fail));
         assert!(TaskFilter::Success.matches(&ok) && !TaskFilter::Success.matches(&fail));
         assert!(TaskFilter::Failed.matches(&fail) && !TaskFilter::Failed.matches(&ok));
 
         assert!(LogFilter::All.matches(&unlogged));
-        assert!(LogFilter::Success.matches(&ok) && !LogFilter::Success.matches(&fail));
-        assert!(LogFilter::Failed.matches(&fail) && !LogFilter::Failed.matches(&ok));
+        assert!(LogFilter::Info.matches(&ok) && !LogFilter::Info.matches(&fail));
+        assert!(LogFilter::Error.matches(&fail) && !LogFilter::Error.matches(&ok));
         assert!(LogFilter::Unlogged.matches(&unlogged) && !LogFilter::Unlogged.matches(&ok));
     }
 }

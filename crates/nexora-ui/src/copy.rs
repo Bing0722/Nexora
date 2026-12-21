@@ -26,7 +26,18 @@ pub const fn settings_dialog_title(english: bool) -> &'static str {
 }
 
 pub fn job_label(job: &Job, english: bool) -> &'static str {
+    use nexora_core::{Activity, PackageMutationKind::*};
     match job {
+        Job::Record(activity, _) => match activity {
+            Activity::Package(Install, _) => tr(english, "安装", "Install"),
+            Activity::Package(Upgrade, _) => pkg_upgrade_btn(english),
+            Activity::Package(Uninstall, _) => pkg_uninstall_btn(english),
+            Activity::Update(_) => tr(english, "准备 Nexora 更新包", "Prepare Nexora update"),
+            Activity::UpdateStopped => tr(english, "更新下载已停止", "Update download stopped"),
+            Activity::UpdateCheck => tr(english, "检查 Nexora 更新", "Check Nexora updates"),
+            Activity::PackageCheck => tr(english, "检查软件包更新", "Check package updates"),
+            Activity::Refresh => tr(english, "刷新软件包", "Refresh packages"),
+        },
         Job::Load => tr(english, "加载工作站配置", "Load preferences"),
         Job::Check => tr(english, "检查便携目录", "Check portable folder"),
         Job::Save(_) => tr(english, "保存偏好设置", "Save preferences"),
@@ -36,14 +47,23 @@ pub fn job_label(job: &Job, english: bool) -> &'static str {
     }
 }
 
-pub fn job_code(job: &Job) -> &'static str {
+pub fn entry_label(job: &Job, en: bool) -> String {
+    use nexora_core::Activity;
+    let label = job_label(job, en);
     match job {
-        Job::Load => "settings.load",
-        Job::Check => "portable.check",
-        Job::Save(_) => "settings.save",
-        Job::LoadViewSchema(_) => "view.schema.load",
-        Job::LoadPackageSnapshot(_) => "snapshot.load",
-        Job::SavePackageSnapshot(_) => "snapshot.save",
+        Job::Record(Activity::Package(_, detail) | Activity::Update(detail), _) => {
+            format!("{label} · {detail}")
+        }
+        Job::LoadPackageSnapshot(source) => format!("{label} · {source}"),
+        _ => label.into(),
+    }
+}
+pub fn level_label(level: nexora_core::Level, en: bool) -> &'static str {
+    use nexora_core::Level::*;
+    match level {
+        Info => tr(en, "信息", "Info"),
+        Warning => tr(en, "警告", "Warning"),
+        Error => tr(en, "错误", "Error"),
     }
 }
 
@@ -766,8 +786,8 @@ pub const fn rule_log_rotate(english: bool) -> &'static str {
 pub const fn rule_no_secrets(english: bool) -> &'static str {
     tr(
         english,
-        "日志仅记录时间戳、操作代号与结果",
-        "Logs contain timestamp, code, and status only",
+        "日志仅记录时间戳、等级、操作代号与结果",
+        "Logs contain timestamp, level, code, and status only",
     )
 }
 

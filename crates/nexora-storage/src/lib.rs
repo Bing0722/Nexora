@@ -314,16 +314,15 @@ impl Storage for Portable {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let op = match job {
-            Job::Load => "settings.load",
-            Job::Save(_) => "settings.save",
-            Job::Check => "portable.check",
-            Job::LoadViewSchema(_) => "view.schema.load",
-            Job::LoadPackageSnapshot(_) => "snapshot.load",
-            Job::SavePackageSnapshot(_) => "snapshot.save",
+        let op = job.code();
+        use nexora_core::Level;
+        let level = match job.level(success) {
+            Level::Info => "INFO",
+            Level::Warning => "WARN",
+            Level::Error => "ERROR",
         };
         let status = if success { "ok" } else { "failed" };
-        writeln!(out, "{ms} {op} {status}")
+        writeln!(out, "{ms} {level} {op} {status}")
     }
     fn load_view_schema(&mut self, view_id: &str) -> io::Result<Option<String>> {
         // 严格限定视图标识字符集，杜绝路径穿越或逃离便携根目录。
@@ -496,12 +495,15 @@ mod tests {
         let path = store.root.join("logs/nexora.log");
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "0 settings.save failed\n"
+            "0 ERROR settings.save failed\n"
         );
         File::create(&path).unwrap().set_len(1024 * 1024).unwrap();
         store.record(UNIX_EPOCH, Job::Check, true).unwrap();
         assert!(store.root.join("logs/nexora.1.log").exists());
-        assert_eq!(fs::read_to_string(path).unwrap(), "0 portable.check ok\n");
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "0 INFO portable.check ok\n"
+        );
     }
 
     #[test]

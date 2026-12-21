@@ -350,7 +350,23 @@ impl Preferences {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Activity {
+    Package(PackageMutationKind, String),
+    Update(String),
+    UpdateStopped,
+    UpdateCheck,
+    PackageCheck,
+    Refresh,
+}
+impl Activity {
+    pub fn is_task(&self) -> bool {
+        matches!(self, Self::Package(..) | Self::Update(_))
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
+    /// 只记录已经结束的操作，绝不再次执行。
+    Record(Activity, bool),
     Load,
     Save(Preferences),
     Check,
@@ -362,6 +378,52 @@ pub enum Job {
     SavePackageSnapshot(u64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warning,
+    Error,
+}
+impl Job {
+    pub fn level(&self, success: bool) -> Level {
+        if success {
+            Level::Info
+        } else if matches!(
+            self,
+            Self::LoadPackageSnapshot(_)
+                | Self::SavePackageSnapshot(_)
+                | Self::Record(
+                    Activity::UpdateCheck | Activity::PackageCheck | Activity::Refresh,
+                    _
+                )
+        ) {
+            Level::Warning
+        } else {
+            Level::Error
+        }
+    }
+    pub fn code(&self) -> &'static str {
+        use PackageMutationKind::*;
+        match self {
+            Self::Record(activity, _) => match activity {
+                Activity::Package(Install, _) => "package.install",
+                Activity::Package(Upgrade, _) => "package.upgrade",
+                Activity::Package(Uninstall, _) => "package.uninstall",
+                Activity::Update(_) => "update.prepare",
+                Activity::UpdateStopped => "update.stopped",
+                Activity::UpdateCheck => "update.check",
+                Activity::PackageCheck => "package.check",
+                Activity::Refresh => "package.refresh",
+            },
+            Self::Load => "settings.load",
+            Self::Save(_) => "settings.save",
+            Self::Check => "portable.check",
+            Self::LoadViewSchema(_) => "view.schema.load",
+            Self::LoadPackageSnapshot(_) => "snapshot.load",
+            Self::SavePackageSnapshot(_) => "snapshot.save",
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub enum Command {
     Open(Page),
@@ -383,6 +445,10 @@ pub enum Rejected {
 
 #[derive(Debug)]
 pub enum Event {
+    Recorded {
+        id: u64,
+        logged: bool,
+    },
     Started(u64, Job),
     Finished {
         id: u64,
@@ -407,12 +473,13 @@ pub enum Event {
         result: Result<Option<PackageSnapshot>, SnapshotStorageError>,
         logged: bool,
     },
-    /// 软件包快照事务性提交结果（成功时携带数据库确认的代次号）。
+    /// 相同内容直接返回已提交代次。
     SnapshotReused {
         source: String,
         generation: u64,
         committed: u64,
     },
+    /// 软件包快照事务性提交结果。
     PackageSnapshotSaved {
         id: u64,
         source: String,
@@ -552,8 +619,14 @@ pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>
             while let Ok(item) = jobs.recv_blocking() {
                 let id = item.id;
                 let job = item.job;
+                if let Job::Record(_, success) = job {
+                    let logged = storage.record(SystemTime::now(), job, success).is_ok();
+                    let _ = output.send_blocking(Event::Recorded { id, logged });
+                    continue;
+                }
                 let _ = output.send_blocking(Event::Started(id, job.clone()));
                 match job.clone() {
+                    Job::Record(..) => unreachable!(),
                     Job::LoadViewSchema(generation) => {
                         let raw_json = storage.load_view_schema("packages");
                         let at = SystemTime::now();
@@ -752,6 +825,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn terminal_log_does_not_start_another_task() {
+        let (mut commands, rx, worker) = start(Memory(Preferences::default())).unwrap();
+        let job = Job::Record(
+            Activity::Package(PackageMutationKind::Upgrade, "private".into()),
+            true,
+        );
+        assert_eq!(job.code(), "package.upgrade");
+        assert_eq!(commands.dispatch(Command::Run(job)), Ok(Receipt::Queued(1)));
+        assert!(matches!(
+            rx.recv_blocking(),
+            Ok(Event::Recorded {
+                id: 1,
+                logged: true
+            })
+        ));
+        worker.shutdown().unwrap();
+    }
     #[test]
     fn ordered_jobs_survive_failure() {
         let (mut commands, rx, worker) = start(Memory(Preferences::default())).unwrap();

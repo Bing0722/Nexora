@@ -16,7 +16,7 @@ use gpui_kit::{
     *,
 };
 use nexora_core::{
-    Command, Commands, Event, Job, PACKAGE_PROVIDER_CARGO, PACKAGE_PROVIDER_NPM,
+    Activity, Command, Commands, Event, Job, PACKAGE_PROVIDER_CARGO, PACKAGE_PROVIDER_NPM,
     PACKAGE_PROVIDER_PNPM, PACKAGE_PROVIDER_VCPKG, PACKAGE_PROVIDER_WINGET, PackageHostEvent,
     PackageQueryResult, PackagesHost, Page, Preferences, Receipt, Receiver, Release, ThemePreset,
     Updates, validate_proxy_url,
@@ -101,12 +101,38 @@ pub fn run(
     });
 }
 
+#[derive(Clone)]
 struct Entry {
     id: u64,
     job: Job,
     time: String,
     success: bool,
-    logged: bool,
+    logged: Option<bool>,
+    sources: Vec<String>,
+    seen: std::time::Instant,
+}
+
+/// 合并同一轮不同来源的成功记录，不能掩盖失败、未落盘或新一轮刷新。
+fn push_snapshot_log(history: &mut VecDeque<Entry>, mut entry: Entry) {
+    if entry.success
+        && entry.logged == Some(true)
+        && let Some(i) = history
+            .iter()
+            .position(|old| old.job.code() == entry.job.code())
+    {
+        let old = &history[i];
+        if old.success
+            && old.logged == Some(true)
+            && entry.seen.duration_since(old.seen) < Duration::from_secs(15)
+            && !old.sources.contains(&entry.sources[0])
+        {
+            entry.seen = old.seen;
+            entry.sources.splice(..0, old.sources.iter().cloned());
+            history.remove(i);
+        }
+    }
+    history.push_front(entry);
+    history.truncate(50);
 }
 
 struct Workstation {
@@ -136,7 +162,8 @@ struct Workstation {
     checking: Option<u64>,
     checking_visible: bool,
     check_hint_epoch: u64,
-    active: Option<(u64, Job)>,
+    tasks: VecDeque<Entry>,
+    rejected_id: u64,
     rejected: bool,
     settings_error: bool,
     log_error: bool,
@@ -250,7 +277,8 @@ impl Workstation {
             checking: None,
             checking_visible: false,
             check_hint_epoch: 0,
-            active: None,
+            tasks: VecDeque::new(),
+            rejected_id: u64::MAX,
             rejected: false,
             settings_error: false,
             log_error: false,
@@ -363,7 +391,13 @@ impl Workstation {
 
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            Event::Started(id, job) => self.active = Some((id, job)),
+            Event::Started(..) => return,
+            Event::Recorded { id, logged } => {
+                self.log_error = !logged;
+                if let Some(e) = self.history.iter_mut().find(|e| e.id == id) {
+                    e.logged = Some(logged);
+                }
+            }
             Event::Finished {
                 id,
                 job,
@@ -371,7 +405,6 @@ impl Workstation {
                 result,
                 logged,
             } => {
-                self.active = None;
                 self.log_error = !logged;
                 let en = self.prefs.english;
                 match job {
@@ -530,11 +563,13 @@ impl Workstation {
                 }
                 let s = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
                 self.history.push_front(Entry {
+                    sources: vec![],
+                    seen: std::time::Instant::now(),
                     id,
                     job,
                     time: format!("{:02}:{:02}:{:02}", s / 3600 % 24, s / 60 % 60, s % 60),
                     success: result.is_ok(),
-                    logged,
+                    logged: Some(logged),
                 });
                 self.history.truncate(50);
             }
@@ -545,7 +580,6 @@ impl Workstation {
                 raw_json,
                 logged,
             } => {
-                self.active = None;
                 self.log_error = !logged;
                 let en = self.prefs.english;
                 let s = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -572,11 +606,13 @@ impl Workstation {
                     );
                 }
                 self.history.push_front(Entry {
+                    sources: vec![],
+                    seen: std::time::Instant::now(),
                     id,
                     job: Job::LoadViewSchema(generation),
                     time,
                     success,
-                    logged,
+                    logged: Some(logged),
                 });
                 self.history.truncate(50);
             }
@@ -587,7 +623,6 @@ impl Workstation {
                 result,
                 logged,
             } => {
-                self.active = None;
                 self.log_error = !logged;
                 let en = self.prefs.english;
                 let s = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -596,21 +631,24 @@ impl Workstation {
                 let provider = schema_view::PackageProviderId::from_source(source);
                 self.packages
                     .apply_loaded_snapshot(provider, result, en, cx);
-                self.history.push_front(Entry {
-                    id,
-                    job: Job::LoadPackageSnapshot(source),
-                    time,
-                    success,
-                    logged,
-                });
-                self.history.truncate(50);
+                push_snapshot_log(
+                    &mut self.history,
+                    Entry {
+                        sources: vec![source.to_string()],
+                        seen: std::time::Instant::now(),
+                        id,
+                        job: Job::LoadPackageSnapshot(source),
+                        time,
+                        success,
+                        logged: Some(logged),
+                    },
+                );
             }
             Event::SnapshotReused {
                 source,
                 generation,
                 committed,
             } => {
-                self.active = None;
                 self.packages.apply_saved_snapshot(
                     schema_view::PackageProviderId::from_source(&source),
                     generation,
@@ -625,7 +663,6 @@ impl Workstation {
                 result,
                 logged,
             } => {
-                self.active = None;
                 self.log_error = !logged;
                 let en = self.prefs.english;
                 let s = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -644,17 +681,55 @@ impl Workstation {
                         copy::snapshot_storage_error_prefix(en),
                     );
                 }
-                self.history.push_front(Entry {
-                    id,
-                    job: Job::SavePackageSnapshot(generation),
-                    time,
-                    success,
-                    logged,
-                });
-                self.history.truncate(50);
+                push_snapshot_log(
+                    &mut self.history,
+                    Entry {
+                        sources: vec![source.to_string()],
+                        seen: std::time::Instant::now(),
+                        id,
+                        job: Job::SavePackageSnapshot(generation),
+                        time,
+                        success,
+                        logged: Some(logged),
+                    },
+                );
             }
         }
         cx.notify();
+    }
+
+    /// 先保留终态，再异步确认日志落盘。队列拒绝也不能丢失用户看到的结果。
+    fn record_activity(&mut self, activity: Activity, success: bool) {
+        let task = activity.is_task();
+        // 仅将固定操作码交给文件日志，目标名称只在会话中显示。
+        let job = Job::Record(activity, success);
+        let (id, logged) = match self.commands.dispatch(Command::Run(job.clone())) {
+            Ok(Receipt::Queued(id)) => (id, None),
+            _ => {
+                self.log_error = true;
+                self.rejected_id -= 1;
+                (self.rejected_id, Some(false))
+            }
+        };
+        let s = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let entry = Entry {
+            sources: vec![],
+            seen: std::time::Instant::now(),
+            id,
+            job,
+            time: format!("{:02}:{:02}:{:02}", s / 3600 % 24, s / 60 % 60, s % 60),
+            success,
+            logged,
+        };
+        if task {
+            self.tasks.push_front(entry.clone());
+            self.tasks.truncate(50);
+        }
+        self.history.push_front(entry);
+        self.history.truncate(50);
     }
 
     fn receive_host_event(
@@ -687,6 +762,7 @@ impl Workstation {
                     self.packages
                         .apply_outdated_result(provider_id, generation, result, en, cx)
                 {
+                    self.record_activity(Activity::PackageCheck, ok);
                     let (kind, msg) = if ok {
                         (toast::ToastKind::Success, copy::pkg_outdated_done(en))
                     } else {
@@ -739,6 +815,10 @@ impl Workstation {
                 {
                     return;
                 }
+                self.record_activity(
+                    Activity::Package(kind, format!("{provider} · {target}")),
+                    result.is_ok(),
+                );
                 self.handle_mutation_finished(
                     provider_id,
                     kind,
@@ -757,7 +837,7 @@ impl Workstation {
                 succeeded,
                 failed,
                 succeeded_keys,
-                ..
+                kind,
             } => {
                 let provider_id = schema_view::PackageProviderId::from_source(&provider);
                 if !self
@@ -767,6 +847,10 @@ impl Workstation {
                 {
                     return;
                 }
+                self.record_activity(
+                    Activity::Package(kind, format!("{provider} · ✓ {succeeded}/{total}")),
+                    failed.is_empty() && succeeded == total,
+                );
                 self.handle_batch_mutation_finished(
                     provider_id,
                     total,
@@ -800,6 +884,7 @@ impl Workstation {
                         .set_storage_error(copy::err_rejected(en).to_owned());
                 }
                 if was_manual {
+                    self.record_activity(Activity::Refresh, true);
                     toast::push(
                         window,
                         cx,
@@ -811,6 +896,7 @@ impl Workstation {
                 }
             }
             Some(Err(_)) if was_manual => {
+                self.record_activity(Activity::Refresh, false);
                 toast::push(
                     window,
                     cx,
@@ -831,6 +917,29 @@ impl Workstation {
         let en = self.prefs.english;
         let placement = self.prefs.toast_placement;
 
+        // 下载进度可合并，重复通知只记录一次终态。就绪仅表示已校验，等待重启。
+        if next != prev {
+            match &next {
+                Release::Ready { info, .. } => {
+                    self.record_activity(Activity::Update(info.version.clone()), true)
+                }
+                Release::UpdateError { info, .. } => {
+                    self.record_activity(Activity::Update(info.version.clone()), false)
+                }
+                Release::Failed | Release::Unavailable => {
+                    self.record_activity(Activity::UpdateCheck, false)
+                }
+                Release::Available(_)
+                    if matches!(prev, Release::Downloading { .. } | Release::Verifying(_)) =>
+                {
+                    self.record_activity(Activity::UpdateStopped, true)
+                }
+                Release::Current | Release::Available(_) => {
+                    self.record_activity(Activity::UpdateCheck, true)
+                }
+                _ => {}
+            }
+        }
         // 实时刷新打开中的更新详情弹窗或设置弹窗进度条。
         if window.has_active_dialog(cx) {
             window.refresh();
