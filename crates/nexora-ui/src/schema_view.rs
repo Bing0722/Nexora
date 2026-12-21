@@ -2,11 +2,11 @@
 //!
 //! 交互设计：
 //! - 顶部三行固定单行高度（禁止换行），切换 Node.js 版本、多选或运行操作时表格零跳动、零挤压；
-//! - 环境栏支持单行胶囊或窄窗/多路径自动下拉切换，完整路径收纳至 `路径详情` 浮层；
+//! - 环境栏支持下拉切换，完整路径收纳至 `路径详情` 浮层；
 //! - 方案 B 极简全宽通透 `DataTable`（无斑马纹、无竖线、48px 行高、左固定勾选列、右固定 `⋯` 操作列）；
 //! - 右键菜单与行尾 `⋯` 下拉菜单共用同一命令构建器，双击行或点详情打开右侧滑出 `Sheet`。
 
-use crate::{Workstation, copy, kit, packages_dialogs::BatchPreviewItem, theme};
+use crate::{Workstation, copy, kit, packages_dialogs::BatchPreviewItem};
 use gpui_kit::{
     assets::IconName as Glyph,
     component::{
@@ -583,14 +583,8 @@ impl DynamicTableDelegate {
                 .child(
                     div()
                         .max_w_full()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(t.secondary.opacity(0.75))
-                        .border_1()
-                        .border_color(t.border.opacity(0.65))
                         .text_xs()
-                        .text_color(t.foreground)
+                        .text_color(t.muted_foreground)
                         .truncate()
                         .child(text),
                 )
@@ -2228,89 +2222,112 @@ impl Workstation {
             None
         };
 
-        // 第 1 行（固定单行高度，禁止换行）：标题 + 已启用的提供者 TabBar + 扫光运行态 + 快照状态。
-        let provider_header = h_flex()
+        // 让扫描数量只在环境选择器变化，避免异步刷新移动来源标签。
+        let header = h_flex()
             .h(rems(2.25))
             .flex_none()
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .overflow_hidden()
+            .gap_2()
             .child(
-                h_flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_family(crate::theme::display_font_family(cx))
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.foreground)
-                            .child(title),
-                    )
-                    .child(
-                        TabBar::new("packages-provider-tabs")
-                            .segmented()
-                            .small()
-                            .selected_index(selected_tab_ix)
-                            .children(enabled_providers.iter().map(|&p| {
-                                copy::pkg_provider_tab(
-                                    p.display_name(),
-                                    state.provider(p).total_packages(),
-                                )
-                            }))
-                            .on_click(cx.listener(move |this, ix: &usize, w, cx| {
-                                if let Some(&target) = tabs_for_click.get(*ix) {
-                                    this.switch_packages_provider(target, w, cx);
-                                }
-                            })),
-                    ),
+                div()
+                    .flex_none()
+                    .font_family(crate::theme::display_font_family(cx))
+                    .text_xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
             )
             .child(
                 h_flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2p5()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .when(!narrow || active_shimmer.is_none(), |row| {
+                        row.child(
+                            kit::StatusPill::new("packages-origin-pill", origin_label)
+                                .tone(origin_tone),
+                        )
+                    })
                     .when_some(active_shimmer, |row, hint| {
                         row.child(kit::ShimmerHint::new(hint))
                     })
-                    .child(
-                        kit::StatusPill::new("packages-origin-pill", origin_label)
-                            .tone(origin_tone),
-                    )
                     .when(!narrow && active_shimmer.is_none(), |row| {
-                        if let Some(ts) = active.last_updated.as_ref() {
+                        row.when_some(active.last_updated.as_ref(), |row, ts| {
                             row.child(
                                 div()
-                                    .flex_none()
                                     .text_xs()
                                     .text_color(t.muted_foreground)
                                     .child(format!("{ts} UTC")),
                             )
-                        } else {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(t.muted_foreground)
-                                    .child(copy::pkg_hint_interactions(en)),
-                            )
-                        }
+                        })
                     }),
-            );
+            )
+            .child(self.render_package_actions(narrow, cx));
 
+        let navigation = h_flex()
+            .h(rems(2.25))
+            .flex_none()
+            .gap_3()
+            .justify_between()
+            .child(
+                div().min_w_0().child(
+                    TabBar::new("packages-provider-tabs")
+                        .underline()
+                        .small()
+                        .selected_index(selected_tab_ix)
+                        .children(enabled_providers.iter().map(|p| p.display_name()))
+                        .on_click(cx.listener(move |this, ix: &usize, w, cx| {
+                            if let Some(&target) = tabs_for_click.get(*ix) {
+                                this.switch_packages_provider(target, w, cx);
+                            }
+                        })),
+                ),
+            )
+            .child(
+                div().flex_1().min_w(rems(6.)).max_w(rems(18.)).child(
+                    Input::new(&state.search_input)
+                        .small()
+                        .cleanable(true)
+                        .prefix(
+                            Icon::new(Glyph::Search)
+                                .small()
+                                .text_color(t.muted_foreground),
+                        ),
+                ),
+            );
+        let outdated_count = active.outdated_count_for_current_env();
+        let scope = h_flex()
+            .h(rems(2.25))
+            .flex_none()
+            .gap_2()
+            .child(self.render_env_context_bar(narrow, cx))
+            .child(
+                div().flex_none().child(
+                    TabBar::new("packages-filter-tabs")
+                        .segmented()
+                        .small()
+                        .selected_index(if active.outdated_only { 1 } else { 0 })
+                        .child(copy::pkg_filter_all(en))
+                        .child(copy::pkg_filter_outdated(outdated_count, en))
+                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                            let want_outdated = *ix == 1;
+                            if this.packages.active().outdated_only != want_outdated {
+                                this.packages.active_mut().outdated_only = want_outdated;
+                                this.packages.rebuild_visible_table(this.prefs.english, cx);
+                                cx.notify();
+                            }
+                        })),
+                ),
+            );
         v_flex()
             .flex_1()
             .min_h_0()
-            .gap_3()
-            .child(provider_header)
-            .child(self.render_npm_provider_workspace(narrow, cx))
+            .gap_2()
+            .child(header)
+            .child(navigation)
+            .child(scope)
+            .child(self.render_npm_provider_workspace(cx))
     }
 
-    fn render_packages_toolbar(&self, narrow: bool, cx: &Context<Self>) -> Div {
-        let t = cx.theme();
+    fn render_package_actions(&self, narrow: bool, cx: &Context<Self>) -> AnyElement {
         let en = self.prefs.english;
         let state = &self.packages;
         let active = state.active();
@@ -2319,9 +2336,7 @@ impl Workstation {
         let busy_any = active.querying || active.mutating;
         let checked_visible = active.visible_checked_items(en);
         let has_checked = !checked_visible.is_empty();
-        let outdated_count = active.outdated_count_for_current_env();
-
-        let right_actions: AnyElement = if has_checked {
+        if has_checked {
             let count = checked_visible.len();
             let up_items = checked_visible.clone();
             let un_items = checked_visible;
@@ -2341,7 +2356,9 @@ impl Workstation {
                         .outline()
                         .small()
                         .icon(Icon::new(Glyph::ArrowUp).small())
-                        .label(copy::pkg_batch_upgrade_btn(count, en))
+                        .accessibility_label(copy::pkg_upgrade_btn(en))
+                        .when(narrow, |b| b.tooltip(copy::pkg_upgrade_btn(en)))
+                        .when(!narrow, |b| b.label(copy::pkg_upgrade_btn(en)))
                         .disabled(!self.ready || active.mutating)
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.open_batch_mutation_dialog(
@@ -2357,7 +2374,9 @@ impl Workstation {
                         .danger()
                         .small()
                         .icon(Icon::new(Glyph::Trash).small())
-                        .label(copy::pkg_batch_uninstall_btn(count, en))
+                        .accessibility_label(copy::pkg_uninstall_btn(en))
+                        .when(narrow, |b| b.tooltip(copy::pkg_uninstall_btn(en)))
+                        .when(!narrow, |b| b.label(copy::pkg_uninstall_btn(en)))
                         .disabled(!self.ready || active.mutating)
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.open_batch_mutation_dialog(
@@ -2372,7 +2391,9 @@ impl Workstation {
                     Button::new("packages-clear-selection-btn")
                         .ghost()
                         .small()
-                        .label(copy::pkg_clear_selection(en))
+                        .icon(Icon::new(Glyph::X).small())
+                        .accessibility_label(copy::pkg_clear_selection(en))
+                        .tooltip(copy::pkg_clear_selection(en))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.packages.active_mut().checked_row_ids.clear();
                             this.packages.rebuild_visible_table(this.prefs.english, cx);
@@ -2383,7 +2404,7 @@ impl Workstation {
         } else {
             let refresh_btn = {
                 let btn = Button::new("packages-refresh-btn")
-                    .outline()
+                    .ghost()
                     .small()
                     .icon(Icon::new(Glyph::RotateCw).small())
                     .accessibility_label(copy::pkg_refresh_btn(en))
@@ -2421,11 +2442,9 @@ impl Workstation {
                         .outline()
                         .small()
                         .icon(Icon::new(Glyph::CircleArrowUp).small())
-                        .label(if active.checking_outdated {
-                            copy::pkg_checking_updates(en)
-                        } else {
-                            copy::pkg_check_updates_btn(en)
-                        })
+                        .accessibility_label(copy::pkg_check_updates_btn(en))
+                        .when(narrow, |b| b.tooltip(copy::pkg_check_updates_btn(en)))
+                        .when(!narrow, |b| b.label(copy::pkg_check_updates_btn(en)))
                         .disabled(
                             !self.ready
                                 || !has_writable_env
@@ -2438,69 +2457,16 @@ impl Workstation {
                 )
                 .child(refresh_btn)
                 .into_any_element()
-        };
-
-        // 第 3 行（固定单行高度，禁止换行）：搜索 / 筛选 / 主操作（或批量操作）。
-        h_flex()
-            .h(rems(2.25))
-            .flex_none()
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div().flex_1().min_w(rems(9.)).max_w(rems(18.)).child(
-                            Input::new(&state.search_input)
-                                .small()
-                                .cleanable(true)
-                                .prefix(
-                                    Icon::new(Glyph::Search)
-                                        .small()
-                                        .text_color(t.muted_foreground),
-                                ),
-                        ),
-                    )
-                    .child(
-                        div().flex_none().child(
-                            TabBar::new("packages-filter-tabs")
-                                .segmented()
-                                .small()
-                                .selected_index(if active.outdated_only { 1 } else { 0 })
-                                .child(copy::pkg_filter_all(en))
-                                .child(copy::pkg_filter_outdated(outdated_count, en))
-                                .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                    let want_outdated = *ix == 1;
-                                    if this.packages.active().outdated_only != want_outdated {
-                                        this.packages.active_mut().outdated_only = want_outdated;
-                                        this.packages.rebuild_visible_table(this.prefs.english, cx);
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                    ),
-            )
-            .child(right_actions)
+        }
     }
 
-    fn render_npm_provider_workspace(&self, narrow: bool, cx: &Context<Self>) -> Div {
+    fn render_npm_provider_workspace(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let en = self.prefs.english;
         let state = &self.packages;
         let active = state.active();
 
-        let mut root = v_flex()
-            .flex_1()
-            .min_h_0()
-            .gap_3()
-            .child(self.render_env_context_bar(narrow, cx))
-            .child(self.render_packages_toolbar(narrow, cx));
-
+        let mut root = v_flex().flex_1().min_h_0().gap_3();
         // 仅真实故障与警告展示紧凑单行横幅，日常扫描/操作状态统一收进顶栏扫光，避免挤压表格。
         if state.host_disconnected {
             root = root.child(div().flex_none().child(kit::StatusBanner::new(
@@ -2606,7 +2572,6 @@ impl Workstation {
 
     fn render_env_selector(
         &self,
-        narrow: bool,
         active_inst: Option<&NpmInstallation>,
         total_pkgs: usize,
         cx: &Context<Self>,
@@ -2616,54 +2581,6 @@ impl Workstation {
         let state = &self.packages;
         let active = state.active();
         let selected_id = active.selected_installation_id.as_deref();
-
-        if !narrow && active.installations.len() <= 3 {
-            let all_btn = {
-                let btn = Button::new("pkg-env-all")
-                    .xsmall()
-                    .flex_none()
-                    .label(format!("{} ({total_pkgs})", copy::pkg_env_all(en)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.packages.active_mut().selected_installation_id = None;
-                        this.packages.rebuild_visible_table(this.prefs.english, cx);
-                        cx.notify();
-                    }));
-                if selected_id.is_none() {
-                    btn.primary()
-                } else {
-                    btn.outline()
-                }
-            };
-            return h_flex()
-                .flex_none()
-                .items_center()
-                .gap_1p5()
-                .child(all_btn)
-                .children(active.installations.iter().map(|inst| {
-                    let id_clone = inst.id.clone();
-                    let is_selected = selected_id == Some(inst.id.as_str());
-                    let badge = env_badge_label(inst, en);
-                    let btn = Button::new(SharedString::from(format!("pkg-env-{}", inst.id)))
-                        .xsmall()
-                        .flex_none()
-                        .label(format!(
-                            "{} · {} ({})",
-                            inst.label, badge, inst.package_count
-                        ))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.packages.active_mut().selected_installation_id =
-                                Some(id_clone.clone());
-                            this.packages.rebuild_visible_table(this.prefs.english, cx);
-                            cx.notify();
-                        }));
-                    if is_selected {
-                        btn.primary()
-                    } else {
-                        btn.outline()
-                    }
-                }))
-                .into_any_element();
-        }
 
         let trigger_label = match active_inst {
             Some(inst) => format!("{} ({})", inst.label, inst.package_count),
@@ -2681,7 +2598,7 @@ impl Workstation {
                     .items_center()
                     .gap_1p5()
                     .child(Icon::new(Glyph::Layers).xsmall())
-                    .child(trigger_label)
+                    .child(div().max_w(rems(8.)).truncate().child(trigger_label))
                     .child(
                         Icon::new(Glyph::ChevronDown)
                             .xsmall()
@@ -2809,24 +2726,11 @@ impl Workstation {
     /// 第 2 行（固定单行高度）：环境切换胶囊/下拉 + 单行截断路径概览 + 路径详情浮层 + 打开目录。
     fn render_env_context_bar(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let t = cx.theme();
-        let palette = cx.global::<theme::Palette>();
         let en = self.prefs.english;
         let provider = self.packages.active_provider;
         let active = self.packages.active();
 
-        let bar = h_flex()
-            .h(rems(2.25))
-            .flex_none()
-            .px_3()
-            .rounded(palette.control_radius)
-            .bg(t.secondary.opacity(0.45))
-            .border_1()
-            .border_color(t.border.opacity(0.65))
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .overflow_hidden();
-
+        let bar = h_flex().flex_1().min_w_0().gap_2();
         if active.installations.is_empty() {
             let pid_browse = provider.plugin_id().to_owned();
             let pid_settings = provider.plugin_id().to_owned();
@@ -2850,7 +2754,9 @@ impl Workstation {
                                 .outline()
                                 .xsmall()
                                 .icon(Icon::new(Glyph::FolderPlus).xsmall())
-                                .label(copy::plugin_browse_dir_btn(en))
+                                .accessibility_label(copy::plugin_browse_dir_btn(en))
+                                .when(narrow, |b| b.tooltip(copy::plugin_browse_dir_btn(en)))
+                                .when(!narrow, |b| b.label(copy::plugin_browse_dir_btn(en)))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.browse_and_add_plugin_dir(pid_browse.clone(), w, cx);
                                 })),
@@ -2860,7 +2766,9 @@ impl Workstation {
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(Glyph::Settings).xsmall())
-                                .label(copy::pkg_plugin_settings_btn(en))
+                                .accessibility_label(copy::pkg_plugin_settings_btn(en))
+                                .when(narrow, |b| b.tooltip(copy::pkg_plugin_settings_btn(en)))
+                                .when(!narrow, |b| b.label(copy::pkg_plugin_settings_btn(en)))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.open_plugin_settings(pid_settings.clone(), w, cx);
                                 })),
@@ -2871,37 +2779,7 @@ impl Workstation {
         let selected_id = active.selected_installation_id.as_deref();
         let active_inst =
             selected_id.and_then(|id| active.installations.iter().find(|i| i.id == id));
-        let total_pkgs: usize = active.installations.iter().map(|i| i.package_count).sum();
-        let path_hint = match active_inst {
-            Some(inst) => inst
-                .npm_bin
-                .clone()
-                .unwrap_or_else(|| inst.global_node_modules.clone()),
-            None => copy::pkg_paths_detected_for(
-                provider.display_name(),
-                active.installations.len(),
-                en,
-            ),
-        };
-
-        let right_controls = h_flex()
-            .flex_1()
-            .min_w_0()
-            .justify_end()
-            .items_center()
-            .gap_2()
-            .when(!narrow, |row| {
-                row.child(
-                    div()
-                        .min_w_0()
-                        .max_w(rems(20.))
-                        .font_family(t.mono_font_family.clone())
-                        .text_xs()
-                        .text_color(t.muted_foreground)
-                        .truncate()
-                        .child(path_hint),
-                )
-            })
+        bar.child(self.render_env_selector(active_inst, active.total_packages(), cx))
             .child(self.render_paths_popover(active_inst, cx))
             .when_some(active_inst, |row, inst| {
                 let dir_to_open = inst.global_node_modules.clone();
@@ -2911,15 +2789,14 @@ impl Workstation {
                         .xsmall()
                         .flex_none()
                         .icon(Icon::new(Glyph::FolderOpen).xsmall())
-                        .label(copy::pkg_open_dir_btn(en))
+                        .accessibility_label(copy::pkg_open_dir_btn(en))
+                        .when(narrow, |b| b.tooltip(copy::pkg_open_dir_btn(en)))
+                        .when(!narrow, |b| b.label(copy::pkg_open_dir_btn(en)))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.open_package_location(dir_to_open.clone(), w, cx);
                         })),
                 )
-            });
-
-        bar.child(self.render_env_selector(narrow, active_inst, total_pkgs, cx))
-            .child(right_controls)
+            })
     }
 
     fn render_schema_table(&self, cx: &Context<Self>) -> Div {
@@ -3190,6 +3067,30 @@ mod tests {
         assert_eq!(count_outdated_for_env(&outdated, Some("node:20")), 2);
         assert_eq!(count_outdated_for_env(&outdated, Some("node:22")), 1);
         assert_eq!(count_outdated_for_env(&outdated, Some("node:18")), 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn batch_actions_follow_visible_selection_without_forgetting_hidden_rows() {
+        let rows = ["eslint", "tsx"]
+            .into_iter()
+            .map(|name| TableRow {
+                id: name.into(),
+                cells: json!({"name":name, "npm_bin":"npm", "version":"1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            })
+            .collect();
+        let mut data = ProviderPackagesData::new(rows, vec![]);
+        data.checked_row_ids.extend(["eslint".into(), "tsx".into()]);
+        data.search_query = "tsx".into();
+        let visible = data.visible_checked_items(false);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name, "tsx");
+        data.search_query = "missing".into();
+        assert!(data.visible_checked_items(false).is_empty());
+        data.search_query.clear();
+        assert_eq!(data.visible_checked_items(false).len(), 2);
     }
 
     #[::core::prelude::v1::test]

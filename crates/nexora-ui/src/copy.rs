@@ -261,14 +261,6 @@ pub const fn pkg_scanning_empty(english: bool) -> &'static str {
     tr(english, "正在扫描本地软件包…", "Scanning local packages…")
 }
 
-pub const fn pkg_hint_interactions(english: bool) -> &'static str {
-    tr(
-        english,
-        "双击行或右键查看详情与操作",
-        "Double-click or right-click a row for details",
-    )
-}
-
 pub const fn pkg_check_updates_btn(english: bool) -> &'static str {
     tr(english, "检查升级", "Check upgrades")
 }
@@ -314,14 +306,6 @@ pub fn pkg_filter_outdated(count: usize, english: bool) -> String {
         format!("Upgrades ({count})")
     } else {
         format!("可升级 ({count})")
-    }
-}
-
-pub fn pkg_paths_detected_for(provider: &str, count: usize, english: bool) -> String {
-    if english {
-        format!("Detected {count} {provider} paths")
-    } else {
-        format!("已检测到 {count} 个 {provider} 路径")
     }
 }
 
@@ -372,14 +356,6 @@ pub fn pkg_uninstall_warn_for(provider: &str, english: bool) -> String {
         )
     } else {
         format!("此操作将从所选 {provider} 全局前缀中移除该包，取消不会产生任何系统修改。")
-    }
-}
-
-pub fn pkg_provider_tab(name: &str, count: usize) -> String {
-    if count > 0 {
-        format!("{name} ({count})")
-    } else {
-        name.to_owned()
     }
 }
 
@@ -536,22 +512,6 @@ pub fn pkg_selected_count(count: usize, english: bool) -> String {
         format!("{count} selected")
     } else {
         format!("已选 {count} 项")
-    }
-}
-
-pub fn pkg_batch_upgrade_btn(count: usize, english: bool) -> String {
-    if english {
-        format!("Upgrade ({count})…")
-    } else {
-        format!("批量升级 ({count})…")
-    }
-}
-
-pub fn pkg_batch_uninstall_btn(count: usize, english: bool) -> String {
-    if english {
-        format!("Uninstall ({count})…")
-    } else {
-        format!("批量卸载 ({count})…")
     }
 }
 
