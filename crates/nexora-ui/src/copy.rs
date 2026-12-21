@@ -423,12 +423,16 @@ pub const fn pkg_uninstall_dialog_title(english: bool) -> &'static str {
     tr(english, "卸载全局软件包", "Uninstall global package")
 }
 
-pub const fn pkg_mutating_busy(english: bool) -> &'static str {
-    tr(
-        english,
-        "正在执行包操作，请等待完成…",
-        "Package operation in progress…",
-    )
+pub fn pkg_operation(kind: nexora_core::PackageMutationKind, english: bool) -> &'static str {
+    use nexora_core::PackageMutationKind::*;
+    match kind {
+        Install => tr(english, "正在安装", "Installing"),
+        Upgrade => tr(english, "正在升级", "Upgrading"),
+        Uninstall => tr(english, "正在卸载", "Uninstalling"),
+    }
+}
+pub const fn pkg_queued(english: bool) -> &'static str {
+    tr(english, "正在排队…", "Queued…")
 }
 
 pub const fn pkg_outdated_done(english: bool) -> &'static str {

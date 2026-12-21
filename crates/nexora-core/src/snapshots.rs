@@ -348,6 +348,15 @@ pub enum PackageHostEvent {
         /// 检查结果（包含最新条目与可选告警）。
         result: Result<(Vec<PackageOutdatedEntry>, Vec<String>), PackageQueryError>,
     },
+    /// 后台即将调用单项命令，当前位置从 1 开始，不代表已完成数量。
+    MutationStarted {
+        provider: String,
+        generation: u64,
+        kind: PackageMutationKind,
+        target: String,
+        current: usize,
+        total: usize,
+    },
     /// 安装 / 升级 / 卸载写操作完成。
     MutationFinished {
         /// 所属提供者标识。
@@ -631,6 +640,23 @@ pub fn start_packages_host(
     let handle = thread::Builder::new()
         .name("nexora-host".into())
         .spawn(move || {
+            // 单项与批量走同一上报路径，确保排队期间不提前显示“正在升级”。
+            let execute = |request: &PackageMutationRequest, generation, current, total| {
+                worker_events
+                    .send_blocking(PackageHostEvent::MutationStarted {
+                        provider: request.provider.clone(),
+                        generation,
+                        kind: request.kind,
+                        target: request.target.clone(),
+                        current,
+                        total,
+                    })
+                    .map_err(|_| PackageQueryError::Disconnected)?;
+                if worker_stopping.load(Ordering::Acquire) {
+                    return Err(PackageQueryError::ShuttingDown);
+                }
+                worker_exec.run_mutation(request, DEFAULT_MUTATION_TIMEOUT)
+            };
             while let Ok(req) = requests.recv_blocking() {
                 if worker_stopping.load(Ordering::Acquire) {
                     break;
@@ -682,7 +708,7 @@ pub fn start_packages_host(
                         generation,
                         request,
                     } => {
-                        let result = worker_exec.run_mutation(&request, DEFAULT_MUTATION_TIMEOUT);
+                        let result = execute(&request, generation, 1, 1);
                         PackageHostEvent::MutationFinished {
                             provider: request.provider,
                             generation,
@@ -717,7 +743,7 @@ pub fn start_packages_host(
                                 target: item.name.clone(),
                                 target_version: item.target_version.clone(),
                             };
-                            match worker_exec.run_mutation(&req, DEFAULT_MUTATION_TIMEOUT) {
+                            match execute(&req, generation, idx + 1, total) {
                                 Ok(_) => {
                                     succeeded += 1;
                                     succeeded_keys
@@ -903,6 +929,32 @@ mod tests {
     }
 
     #[test]
+    fn single_upgrade_reports_target_before_completion() {
+        let (host, events, worker) = start_packages_host(PartialBatchExecutor).unwrap();
+        host.request_upgrade(
+            "npm",
+            3,
+            "node".into(),
+            "npm.cmd".into(),
+            "tree-sitter-cli".into(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(events.recv_blocking().unwrap(),PackageHostEvent::MutationStarted {target, generation:3, current:1,total:1,..} if target=="tree-sitter-cli")
+        );
+        assert!(matches!(
+            events.recv_blocking().unwrap(),
+            PackageHostEvent::MutationFinished {
+                generation: 3,
+                result: Ok(_),
+                ..
+            }
+        ));
+        worker.shutdown(Duration::from_millis(200)).unwrap();
+    }
+
+    #[test]
     fn host_bridge_aggregates_partial_batch_mutation_results() {
         let (host, events, worker) = start_packages_host(PartialBatchExecutor).unwrap();
         let items = vec![
@@ -928,6 +980,24 @@ mod tests {
             items,
         )
         .unwrap();
+        for (index, expected) in ["typescript", "bad-pkg"].iter().enumerate() {
+            let PackageHostEvent::MutationStarted {
+                provider,
+                generation,
+                kind,
+                target,
+                current,
+                total,
+            } = events.recv_blocking().unwrap()
+            else {
+                panic!("预期逐项启动通知")
+            };
+            assert_eq!(provider, PACKAGE_PROVIDER_PNPM);
+            assert_eq!(generation, 7);
+            assert_eq!(kind, PackageMutationKind::Upgrade);
+            assert_eq!(target, *expected);
+            assert_eq!((current, total), (index + 1, 2));
+        }
         let PackageHostEvent::BatchMutationFinished {
             provider,
             generation,

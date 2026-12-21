@@ -19,6 +19,7 @@ use gpui_kit::{
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         popover::Popover,
         scroll::ScrollableElement as _,
+        spinner::Spinner,
         tab::TabBar,
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
         v_flex,
@@ -876,6 +877,7 @@ pub(super) struct ProviderPackagesData {
     pub(super) data_generation: u64,
     pub(super) outdated_generation: u64,
     pub(super) mutation_generation: u64,
+    pub(super) progress: Option<MutationProgress>,
     pub(super) querying: bool,
     pub(super) checking_outdated: bool,
     pub(super) outdated_checked_once: bool,
@@ -898,13 +900,26 @@ pub(super) struct ProviderPackagesData {
     pub(super) selected_row_id: Option<String>,
 }
 
+/// 保留原始字段以便执行中切换语言，排队时尚无当前项。
+pub(super) struct MutationProgress {
+    pub(super) kind: PackageMutationKind,
+    pub(super) target: String,
+    pub(super) current: usize,
+    pub(super) total: usize,
+}
+
 impl ProviderPackagesData {
+    pub(super) fn accepts_mutation(&self, generation: u64) -> bool {
+        self.mutating && self.mutation_generation == generation
+    }
+
     fn new(data_rows: Vec<TableRow>, warnings: Vec<String>) -> Self {
         Self {
             origin: DataOrigin::SampleFallback,
             data_generation: 0,
             outdated_generation: 0,
             mutation_generation: 0,
+            progress: None,
             querying: false,
             checking_outdated: false,
             outdated_checked_once: false,
@@ -943,6 +958,7 @@ impl ProviderPackagesData {
     }
 
     pub(super) fn next_mutation_generation(&mut self) -> u64 {
+        self.progress = None;
         self.mutation_generation = self.mutation_generation.wrapping_add(1);
         self.mutation_generation
     }
@@ -1182,6 +1198,7 @@ impl PackagesSchemaState {
         ] {
             slot.querying = false;
             slot.checking_outdated = false;
+            slot.progress = None;
             slot.mutating = false;
         }
     }
@@ -1841,6 +1858,7 @@ impl Workstation {
                 .request_install(provider.id(), generation, target_id, npm_bin, spec)
         {
             let slot = self.packages.provider_mut(provider);
+            slot.progress = None;
             slot.mutating = false;
             slot.mutation_error = Some(err.to_string());
             self.packages.rebuild_visible_table(self.prefs.english, cx);
@@ -1886,6 +1904,7 @@ impl Workstation {
             target_version,
         ) {
             let slot = self.packages.provider_mut(provider);
+            slot.progress = None;
             slot.mutating = false;
             slot.mutation_error = Some(err.to_string());
             self.packages.rebuild_visible_table(self.prefs.english, cx);
@@ -1926,6 +1945,7 @@ impl Workstation {
             name,
         ) {
             let slot = self.packages.provider_mut(provider);
+            slot.progress = None;
             slot.mutating = false;
             slot.mutation_error = Some(err.to_string());
             self.packages.rebuild_visible_table(self.prefs.english, cx);
@@ -1962,6 +1982,7 @@ impl Workstation {
                 .request_batch_mutation(provider.id(), generation, kind, items)
         {
             let slot = self.packages.provider_mut(provider);
+            slot.progress = None;
             slot.mutating = false;
             slot.mutation_error = Some(err.to_string());
             self.packages.rebuild_visible_table(self.prefs.english, cx);
@@ -1991,6 +2012,7 @@ impl Workstation {
         let en = self.prefs.english;
         let is_active = self.packages.active_provider == provider;
         let slot = self.packages.provider_mut(provider);
+        slot.progress = None;
         slot.mutating = false;
         match result {
             Ok(_) => {
@@ -2046,6 +2068,7 @@ impl Workstation {
     ) {
         let en = self.prefs.english;
         let slot = self.packages.provider_mut(provider);
+        slot.progress = None;
         slot.mutating = false;
         for key in succeeded_keys {
             slot.outdated_map.remove(&key);
@@ -2228,7 +2251,7 @@ impl Workstation {
         };
 
         let active_shimmer = if active.mutating {
-            Some(copy::pkg_mutating_busy(en))
+            None
         } else if active.checking_outdated {
             Some(copy::pkg_checking_updates(en))
         } else if active.querying {
@@ -2255,25 +2278,60 @@ impl Workstation {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .when(!narrow || active_shimmer.is_none(), |row| {
-                        row.child(
-                            kit::StatusPill::new("packages-origin-pill", origin_label)
-                                .tone(origin_tone),
-                        )
+                    .when(active.mutating, |row| {
+                        let mut row = row.child(Spinner::new().small().color(t.primary));
+                        if let Some(progress) = &active.progress {
+                            if progress.total > 1 {
+                                row =
+                                    row.child(
+                                        div().flex_none().text_xs().text_color(t.primary).child(
+                                            format!("{}/{}", progress.current, progress.total),
+                                        ),
+                                    );
+                            }
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_sm()
+                                    .child(copy::pkg_operation(progress.kind, en)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(progress.target.clone()),
+                            )
+                        } else {
+                            row.child(div().text_sm().child(copy::pkg_queued(en)))
+                        }
                     })
+                    .when(
+                        !active.mutating && (!narrow || active_shimmer.is_none()),
+                        |row| {
+                            row.child(
+                                kit::StatusPill::new("packages-origin-pill", origin_label)
+                                    .tone(origin_tone),
+                            )
+                        },
+                    )
                     .when_some(active_shimmer, |row, hint| {
                         row.child(kit::ShimmerHint::new(hint))
                     })
-                    .when(!narrow && active_shimmer.is_none(), |row| {
-                        row.when_some(active.last_updated.as_ref(), |row, ts| {
-                            row.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.muted_foreground)
-                                    .child(format!("{ts} UTC")),
-                            )
-                        })
-                    }),
+                    .when(
+                        !active.mutating && !narrow && active_shimmer.is_none(),
+                        |row| {
+                            row.when_some(active.last_updated.as_ref(), |row, ts| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.muted_foreground)
+                                        .child(format!("{ts} UTC")),
+                                )
+                            })
+                        },
+                    ),
             )
             .child(self.render_package_actions(narrow, cx));
 
@@ -3097,6 +3155,19 @@ mod tests {
         assert_eq!(count_outdated_for_env(&outdated, Some("node:20")), 2);
         assert_eq!(count_outdated_for_env(&outdated, Some("node:22")), 1);
         assert_eq!(count_outdated_for_env(&outdated, Some("node:18")), 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn progress_requires_current_unfinished_mutation() {
+        let mut slot = ProviderPackagesData::empty_live();
+        let old = slot.next_mutation_generation();
+        slot.mutating = true;
+        assert!(slot.accepts_mutation(old));
+        let new = slot.next_mutation_generation();
+        assert!(!slot.accepts_mutation(old));
+        assert!(slot.accepts_mutation(new));
+        slot.mutating = false;
+        assert!(!slot.accepts_mutation(new));
     }
 
     #[::core::prelude::v1::test]

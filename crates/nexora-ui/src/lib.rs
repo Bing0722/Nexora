@@ -690,15 +690,42 @@ impl Workstation {
                 }
                 cx.notify();
             }
+            PackageHostEvent::MutationStarted {
+                provider,
+                generation,
+                kind,
+                target,
+                current,
+                total,
+            } => {
+                let id = schema_view::PackageProviderId::from_source(&provider);
+                let slot = self.packages.provider_mut(id);
+                if slot.accepts_mutation(generation) {
+                    slot.progress = Some(schema_view::MutationProgress {
+                        kind,
+                        target,
+                        current,
+                        total,
+                    });
+                    cx.notify();
+                }
+            }
             PackageHostEvent::MutationFinished {
                 provider,
+                generation,
                 kind,
                 target,
                 installation_id,
                 result,
-                ..
             } => {
                 let provider_id = schema_view::PackageProviderId::from_source(&provider);
+                if !self
+                    .packages
+                    .provider(provider_id)
+                    .accepts_mutation(generation)
+                {
+                    return;
+                }
                 self.handle_mutation_finished(
                     provider_id,
                     kind,
@@ -712,6 +739,7 @@ impl Workstation {
             }
             PackageHostEvent::BatchMutationFinished {
                 provider,
+                generation,
                 total,
                 succeeded,
                 failed,
@@ -719,6 +747,13 @@ impl Workstation {
                 ..
             } => {
                 let provider_id = schema_view::PackageProviderId::from_source(&provider);
+                if !self
+                    .packages
+                    .provider(provider_id)
+                    .accepts_mutation(generation)
+                {
+                    return;
+                }
                 self.handle_batch_mutation_finished(
                     provider_id,
                     total,
