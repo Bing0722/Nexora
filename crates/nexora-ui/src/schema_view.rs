@@ -3,7 +3,7 @@
 //! 交互设计：
 //! - 顶部三行固定单行高度（禁止换行），切换 Node.js 版本、多选或运行操作时表格零跳动、零挤压；
 //! - 环境栏支持下拉切换，完整路径收纳至 `路径详情` 浮层；
-//! - 方案 B 极简全宽通透 `DataTable`（无斑马纹、无竖线、48px 行高、左固定勾选列、右固定 `⋯` 操作列）；
+//! - 方案 B 极简全宽通透 `DataTable`（无斑马纹、无竖线、48px 行高、按需显示的左固定勾选列、右固定 `⋯` 操作列）；
 //! - 右键菜单与行尾 `⋯` 下拉菜单共用同一命令构建器，双击行或点详情打开右侧滑出 `Sheet`。
 
 use crate::{Workstation, copy, kit, packages_dialogs::BatchPreviewItem};
@@ -330,6 +330,7 @@ pub(super) struct DynamicTableDelegate {
     view: Option<WeakEntity<Workstation>>,
     columns: Vec<TableColumn>,
     rows: Vec<TableRow>,
+    selecting: bool,
     checked_ids: HashSet<String>,
     outdated_map: HashMap<(String, String), String>,
     unknown_label: SharedString,
@@ -350,6 +351,7 @@ impl DynamicTableDelegate {
             view,
             columns,
             rows,
+            selecting: false,
             checked_ids: HashSet::new(),
             outdated_map: HashMap::new(),
             unknown_label,
@@ -404,31 +406,41 @@ impl DynamicTableDelegate {
     }
 
     fn actions_col_ix(&self) -> usize {
-        self.columns.len() + 1
+        self.columns.len() + usize::from(self.selecting)
     }
 
     fn data_column(&self, col_ix: usize) -> Option<&TableColumn> {
-        col_ix.checked_sub(1).and_then(|ix| self.columns.get(ix))
+        col_ix
+            .checked_sub(usize::from(self.selecting))
+            .and_then(|ix| self.columns.get(ix))
     }
 
     fn render_checkbox_cell(&self, row_ix: usize) -> AnyElement {
-        let row_id = self.rows.get(row_ix).map(|r| r.id.clone());
-        let checked = row_id
-            .as_ref()
-            .is_some_and(|id| self.checked_ids.contains(id));
+        let Some(row) = self.rows.get(row_ix) else {
+            return div().into_any_element();
+        };
+        let row_id = row.id.clone();
+        let checked = self.checked_ids.contains(&row_id);
         let view = self.view.clone();
+        let start = view.clone();
         div()
             .w_full()
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                // 单击由 Checkbox 自身处理，跨行拖动仍可从勾选列起步。
+                if let Some(view) = &start {
+                    let _ = view.update(cx, |this, _| this.begin_package_drag(row_ix, true));
+                }
+                cx.stop_propagation()
+            })
             .child(
-                Checkbox::new(("pkg-row-cb", row_ix))
+                Checkbox::new(SharedString::from(format!("pkg-row-cb-{row_id}")))
                     .checked(checked)
                     .on_click(move |next, _, cx| {
-                        if let (Some(view), Some(id)) = (&view, &row_id) {
-                            let id = id.clone();
+                        if let Some(view) = &view {
+                            let id = row_id.clone();
                             let next = *next;
                             let _ = view.update(cx, |this, cx| {
                                 this.set_package_checked(id, next, cx);
@@ -456,7 +468,7 @@ impl DynamicTableDelegate {
             .justify_center()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                Button::new(("pkg-row-more", row_ix))
+                Button::new(SharedString::from(format!("pkg-row-more-{}", row.id)))
                     .ghost()
                     .xsmall()
                     .icon(
@@ -600,7 +612,7 @@ impl DynamicTableDelegate {
             .into_any_element()
     }
     fn cell_content(&self, row_ix: usize, col_ix: usize, cx: &App) -> AnyElement {
-        if col_ix == 0 {
+        if self.selecting && col_ix == 0 {
             return self.render_checkbox_cell(row_ix);
         }
         if col_ix == self.actions_col_ix() {
@@ -650,7 +662,7 @@ impl DynamicTableDelegate {
 
 impl TableDelegate for DynamicTableDelegate {
     fn columns_count(&self, _cx: &App) -> usize {
-        self.columns.len() + 2
+        self.actions_col_ix() + 1
     }
 
     fn rows_count(&self, _cx: &App) -> usize {
@@ -658,7 +670,7 @@ impl TableDelegate for DynamicTableDelegate {
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
-        if col_ix == 0 {
+        if self.selecting && col_ix == 0 {
             return Column::new("__select", "")
                 .width(px(48.))
                 .min_width(px(48.))
@@ -712,7 +724,7 @@ impl TableDelegate for DynamicTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        if col_ix == 0 {
+        if self.selecting && col_ix == 0 {
             let visible_count = self.rows.len();
             let checked_visible = self
                 .rows
@@ -761,6 +773,38 @@ impl TableDelegate for DynamicTableDelegate {
             .truncate()
             .child(title)
             .into_any_element()
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let (Some(row), Some(view)) = (self.rows.get(row_ix), self.view.clone()) else {
+            return div().id(("pkg-empty-row", row_ix));
+        };
+        let start = view.clone();
+        let finish = view.clone();
+        div()
+            .id(SharedString::from(format!("pkg-row-{}", row.id)))
+            .when(self.checked_ids.contains(&row.id), |row| {
+                row.bg(cx.theme().primary.opacity(0.10))
+            })
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let _ = start.update(cx, |this, _| this.begin_package_drag(row_ix, false));
+            })
+            .on_mouse_move(move |event, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    let _ = view.update(cx, |this, cx| this.extend_package_drag(row_ix, cx));
+                }
+            })
+            // DataTable 的点击处理会停止冒泡，必须先在捕获阶段结束本次手势。
+            .capture_any_mouse_up(move |event, _, cx| {
+                if event.button == MouseButton::Left {
+                    let _ = finish.update(cx, |this, cx| this.finish_package_drag(row_ix, cx));
+                }
+            })
     }
 
     fn render_td(
@@ -867,7 +911,7 @@ impl TableDelegate for DynamicTableDelegate {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _cx: &App) -> Option<SharedString> {
-        if col_ix == 0 || col_ix == self.actions_col_ix() {
+        if col_ix == self.actions_col_ix() {
             return None;
         }
         let row = self.rows.get(row_ix)?;
@@ -893,6 +937,7 @@ pub(super) struct ProviderPackagesData {
     pub(super) data_rows: Vec<TableRow>,
     pub(super) installations: Vec<NpmInstallation>,
     pub(super) outdated_map: HashMap<(String, String), String>,
+    selecting: bool,
     pub(super) checked_row_ids: HashSet<String>,
     pub(super) selected_installation_id: Option<String>,
     pub(super) install_target_id: Option<String>,
@@ -935,6 +980,7 @@ impl ProviderPackagesData {
             data_rows,
             installations: Vec::new(),
             outdated_map: HashMap::new(),
+            selecting: false,
             checked_row_ids: HashSet::new(),
             selected_installation_id: None,
             install_target_id: None,
@@ -996,17 +1042,12 @@ impl ProviderPackagesData {
     }
 
     /// 过滤并返回当前可见的已勾选行（筛选隐藏的行绝不参与批量操作）。
-    pub(super) fn visible_checked_items(&self, english: bool) -> Vec<BatchPreviewItem> {
+    fn visible_checked_items(&self, english: bool) -> Vec<BatchPreviewItem> {
         self.build_visible_rows(english)
             .into_iter()
             .filter(|r| self.checked_row_ids.contains(&r.id))
             .filter_map(|row| {
-                let npm_bin = row
-                    .cells
-                    .get("npm_bin")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)?;
+                let npm_bin = package_executable(&row)?.to_owned();
                 let installation_id = row
                     .cells
                     .get("installation_id")
@@ -1034,8 +1075,39 @@ impl ProviderPackagesData {
     }
 }
 
+/// 数量与确认框必须使用同一个可操作条件，缺少可执行文件时不下发写入。
+fn package_executable(row: &TableRow) -> Option<&str> {
+    row.cells
+        .get("npm_bin")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// 行号只在这一次按下到松开之间有效；可见行变化时必须丢弃手势。
+struct PackageDrag {
+    anchor: usize,
+    tip: Option<usize>,
+    before: HashSet<String>,
+    checkbox: bool,
+}
+
+impl PackageDrag {
+    /// 以按下时的勾选为基准，快速跨行也包含中间所有可见项。
+    fn extend(&mut self, end: usize, rows: &[TableRow]) -> Option<HashSet<String>> {
+        if self.tip.unwrap_or(self.anchor) == end {
+            return None;
+        }
+        let range = rows.get(self.anchor.min(end)..=self.anchor.max(end))?;
+        self.tip = Some(end);
+        let mut selected = self.before.clone();
+        selected.extend(range.iter().map(|row| row.id.clone()));
+        Some(selected)
+    }
+}
+
 /// 软件包声明式视图状态、多提供者数据槽位（`npm` / `pnpm` / `cargo` / `vcpkg` / `winget`）与虚拟化 `DataTable` 句柄。
 pub(super) struct PackagesSchemaState {
+    drag: Option<PackageDrag>,
     pub(super) table_state: Entity<TableState<DynamicTableDelegate>>,
     pub(super) search_input: Entity<InputState>,
     pub(super) active_provider: PackageProviderId,
@@ -1127,6 +1199,7 @@ impl PackagesSchemaState {
         });
 
         Self {
+            drag: None,
             table_state,
             search_input,
             active_provider: PackageProviderId::Npm,
@@ -1493,7 +1566,10 @@ impl PackagesSchemaState {
         selected_id: Option<&str>,
         cx: &mut Context<Workstation>,
     ) {
+        self.drag = None;
+        let selecting = self.active().selecting;
         let restored = self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().selecting = selecting;
             let next_ix = table.delegate_mut().apply_update(
                 cols,
                 rows,
@@ -1667,6 +1743,64 @@ impl Workstation {
         cx.notify();
     }
 
+    fn begin_package_drag(&mut self, row: usize, checkbox: bool) {
+        self.packages.drag = Some(PackageDrag {
+            anchor: row,
+            tip: None,
+            before: self.packages.active().checked_row_ids.clone(),
+            checkbox,
+        });
+    }
+
+    fn extend_package_drag(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(drag) = &mut self.packages.drag else {
+            return;
+        };
+        let rows = &self.packages.table_state.read(cx).delegate().rows;
+        if let Some(ids) = drag.extend(row, rows) {
+            let slot = self.packages.active_mut();
+            slot.selecting = true;
+            slot.checked_row_ids = ids;
+            self.sync_package_checks(cx);
+        }
+    }
+
+    fn finish_package_drag(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(drag) = self.packages.drag.take() else {
+            return;
+        };
+        if drag.tip.is_none()
+            && !drag.checkbox
+            && drag.anchor == row
+            && self.packages.active().selecting
+            && let Some(id) = self
+                .packages
+                .table_state
+                .read(cx)
+                .delegate()
+                .row_id(row)
+                .map(str::to_owned)
+        {
+            let checked = !self.packages.active().checked_row_ids.contains(&id);
+            self.set_package_checked(id, checked, cx);
+        }
+    }
+
+    /// 仅勾选变化时不重新筛选或重建整张表，避免拖动中重置滚动位置。
+    fn sync_package_checks(&self, cx: &mut Context<Self>) {
+        let active = self.packages.active();
+        self.packages.table_state.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.checked_ids.clone_from(&active.checked_row_ids);
+            if delegate.selecting != active.selecting {
+                delegate.selecting = active.selecting;
+                table.refresh(cx);
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub(super) fn set_package_checked(
         &mut self,
         row_id: String,
@@ -1679,8 +1813,7 @@ impl Workstation {
         } else {
             slot.checked_row_ids.remove(&row_id);
         }
-        self.packages.rebuild_visible_table(self.prefs.english, cx);
-        cx.notify();
+        self.sync_package_checks(cx);
     }
 
     pub(super) fn toggle_all_visible_packages(&mut self, select_all: bool, cx: &mut Context<Self>) {
@@ -1701,8 +1834,7 @@ impl Workstation {
                 slot.checked_row_ids.remove(&id);
             }
         }
-        self.packages.rebuild_visible_table(self.prefs.english, cx);
-        cx.notify();
+        self.sync_package_checks(cx);
     }
 
     pub(super) fn open_package_location(
@@ -2080,7 +2212,11 @@ impl Workstation {
             slot.outdated_map.remove(&key);
         }
         if failed.is_empty() {
+            slot.selecting = false;
             slot.checked_row_ids.clear();
+            if provider == self.packages.active_provider {
+                self.sync_package_checks(cx);
+            }
             crate::toast::push(
                 window,
                 cx,
@@ -2413,12 +2549,15 @@ impl Workstation {
 
         let has_writable_env = active.installations.iter().any(|i| i.npm_bin.is_some());
         let busy_any = active.querying || active.mutating;
-        let checked_visible = active.visible_checked_items(en);
-        let has_checked = !checked_visible.is_empty();
-        if has_checked {
-            let count = checked_visible.len();
-            let up_items = checked_visible.clone();
-            let un_items = checked_visible;
+        if active.selecting {
+            // 仅在打开确认框时构造命令预览，拖动时只统计当前可见的目标。
+            let rows = &state.table_state.read(cx).delegate().rows;
+            let count = rows
+                .iter()
+                .filter(|r| {
+                    active.checked_row_ids.contains(&r.id) && package_executable(r).is_some()
+                })
+                .count();
             h_flex()
                 .flex_none()
                 .items_center()
@@ -2438,11 +2577,13 @@ impl Workstation {
                         .accessibility_label(copy::pkg_upgrade_btn(en))
                         .when(narrow, |b| b.tooltip(copy::pkg_upgrade_btn(en)))
                         .when(!narrow, |b| b.label(copy::pkg_upgrade_btn(en)))
-                        .disabled(!self.ready || active.mutating)
+                        .disabled(count == 0 || !self.ready || active.mutating)
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.open_batch_mutation_dialog(
                                 PackageMutationKind::Upgrade,
-                                up_items.clone(),
+                                this.packages
+                                    .active()
+                                    .visible_checked_items(this.prefs.english),
                                 w,
                                 cx,
                             );
@@ -2456,11 +2597,13 @@ impl Workstation {
                         .accessibility_label(copy::pkg_uninstall_btn(en))
                         .when(narrow, |b| b.tooltip(copy::pkg_uninstall_btn(en)))
                         .when(!narrow, |b| b.label(copy::pkg_uninstall_btn(en)))
-                        .disabled(!self.ready || active.mutating)
+                        .disabled(count == 0 || !self.ready || active.mutating)
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.open_batch_mutation_dialog(
                                 PackageMutationKind::Uninstall,
-                                un_items.clone(),
+                                this.packages
+                                    .active()
+                                    .visible_checked_items(this.prefs.english),
                                 w,
                                 cx,
                             );
@@ -2474,9 +2617,11 @@ impl Workstation {
                         .accessibility_label(copy::pkg_clear_selection(en))
                         .tooltip(copy::pkg_clear_selection(en))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.packages.active_mut().checked_row_ids.clear();
-                            this.packages.rebuild_visible_table(this.prefs.english, cx);
-                            cx.notify();
+                            this.packages.drag = None;
+                            let slot = this.packages.active_mut();
+                            slot.selecting = false;
+                            slot.checked_row_ids.clear();
+                            this.sync_package_checks(cx);
                         })),
                 )
                 .into_any_element()
@@ -2535,6 +2680,17 @@ impl Workstation {
                         })),
                 )
                 .child(refresh_btn)
+                .child(
+                    Button::new("packages-select-btn")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(Glyph::ListChecks).small())
+                        .label(copy::pkg_select(en))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.packages.active_mut().selecting = true;
+                            this.sync_package_checks(cx);
+                        })),
+                )
                 .into_any_element()
         }
     }
@@ -2888,14 +3044,26 @@ impl Workstation {
 
     fn render_schema_table(&self, cx: &Context<Self>) -> Div {
         kit::surface_card(cx).flex_1().min_h_0().child(
-            div().flex_1().min_h_0().child(
-                DataTable::new(&self.packages.table_state)
-                    .with_size(ComponentSize::Size(px(48.)))
-                    .header_row_height(px(38.))
-                    .stripe(false)
-                    .bordered(false)
-                    .fixed_cols_border(false),
-            ),
+            div()
+                .flex_1()
+                .min_h_0()
+                .capture_any_mouse_down(cx.listener(|this, _, _, _| this.packages.drag = None))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.packages.drag = None),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.packages.drag = None),
+                )
+                .child(
+                    DataTable::new(&self.packages.table_state)
+                        .with_size(ComponentSize::Size(px(48.)))
+                        .header_row_height(px(38.))
+                        .stripe(false)
+                        .bordered(false)
+                        .fixed_cols_border(false),
+                ),
         )
     }
 }
@@ -3123,7 +3291,11 @@ mod tests {
         );
         assert_eq!(next_ix, Some(1));
         assert_eq!(delegate.columns.len(), 2);
-        assert_eq!(delegate.columns.len() + 2, 4);
+        assert_eq!(delegate.actions_col_ix(), 2);
+        assert_eq!(delegate.data_column(0).unwrap().key, "version");
+        delegate.selecting = true;
+        assert!(delegate.data_column(0).is_none());
+        assert_eq!(delegate.data_column(1).unwrap().key, "version");
         assert_eq!(delegate.columns[0].title, "版本");
 
         let removed_ix = delegate.apply_update(
@@ -3162,6 +3334,37 @@ mod tests {
         assert_eq!(count_outdated_for_env(&outdated, Some("node:20")), 2);
         assert_eq!(count_outdated_for_env(&outdated, Some("node:22")), 1);
         assert_eq!(count_outdated_for_env(&outdated, Some("node:18")), 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn drag_selects_visible_range_in_both_directions_and_preserves_prior_checks() {
+        let rows: Vec<_> = ["a", "c", "d", "e"]
+            .into_iter()
+            .map(|id| TableRow {
+                id: id.into(),
+                cells: Default::default(),
+            })
+            .collect();
+        let mut drag = PackageDrag {
+            anchor: 1,
+            tip: None,
+            before: HashSet::from(["hidden".into()]),
+            checkbox: false,
+        };
+        assert!(drag.extend(1, &rows).is_none());
+        assert_eq!(
+            drag.extend(3, &rows).unwrap(),
+            HashSet::from(["hidden".into(), "c".into(), "d".into(), "e".into()])
+        );
+        assert_eq!(
+            drag.extend(0, &rows).unwrap(),
+            HashSet::from(["hidden".into(), "a".into(), "c".into()])
+        );
+        assert_eq!(
+            drag.extend(1, &rows).unwrap(),
+            HashSet::from(["hidden".into(), "c".into()])
+        );
+        assert!(drag.extend(4, &rows).is_none());
     }
 
     #[::core::prelude::v1::test]

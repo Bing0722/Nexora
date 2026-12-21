@@ -527,8 +527,12 @@ pub fn pkg_selected_count(count: usize, english: bool) -> String {
     }
 }
 
+pub const fn pkg_select(english: bool) -> &'static str {
+    tr(english, "选择", "Select")
+}
+
 pub const fn pkg_clear_selection(english: bool) -> &'static str {
-    tr(english, "取消选择", "Clear")
+    tr(english, "取消选择", "Cancel selection")
 }
 
 pub const fn pkg_batch_upgrade_title(english: bool) -> &'static str {
