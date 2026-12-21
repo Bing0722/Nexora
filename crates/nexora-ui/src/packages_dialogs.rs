@@ -1096,7 +1096,7 @@ fn detail_path_box(
 ) -> AnyElement {
     let t = cx.theme();
     h_flex()
-        .items_start()
+        .items_center()
         .justify_between()
         .gap_2()
         .px_3()
@@ -1106,13 +1106,21 @@ fn detail_path_box(
         .border_1()
         .border_color(t.border)
         .child(
-            div()
+            // 路径在盘符处容易被自动断行，滚动区域只包含原文，复制按钮保持可见。
+            h_flex()
                 .flex_1()
                 .min_w_0()
-                .font_family(t.mono_font_family.clone())
-                .text_xs()
-                .text_color(t.foreground)
-                .child(display),
+                .overflow_x_scrollbar()
+                .id(format!("path-scroll-{id}"))
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .font_family(t.mono_font_family.clone())
+                        .text_xs()
+                        .text_color(t.foreground)
+                        .child(display),
+                ),
         )
         .when_some(copy_value, |row, val| {
             row.child(
