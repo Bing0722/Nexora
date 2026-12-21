@@ -2759,7 +2759,8 @@ impl Workstation {
             let t = cx.theme();
             let view_add = view_for_add_dir.clone();
             v_flex()
-                .w(rems(30.))
+                // 给常见 WindowsApps 路径的文件名和复制按钮留出空间。
+                .w(rems(34.))
                 .max_h(rems(22.))
                 .overflow_y_scrollbar()
                 .p_3()
