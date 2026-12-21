@@ -599,6 +599,53 @@ impl DynamicTableDelegate {
             .child(text)
             .into_any_element()
     }
+    fn cell_content(&self, row_ix: usize, col_ix: usize, cx: &App) -> AnyElement {
+        if col_ix == 0 {
+            return self.render_checkbox_cell(row_ix);
+        }
+        if col_ix == self.actions_col_ix() {
+            return self.render_row_actions_cell(row_ix, cx);
+        }
+
+        let col = self.data_column(col_ix);
+        let col_key = col.map(|c| c.key.as_str());
+        let row_opt = self.rows.get(row_ix);
+        let (text, is_unknown) = match (row_opt, col) {
+            (Some(row), Some(col)) => {
+                format_cell_value(row.cells.get(&col.key), self.unknown_label.as_ref())
+            }
+            _ => (self.unknown_label.to_string(), true),
+        };
+
+        // 方案 B：按列职责委托至独立小函数，避免调试构建下单个渲染帧栈过大。
+        if col_key == Some("name") {
+            return self.render_name_cell(row_opt, text, is_unknown, cx);
+        }
+        if col_key == Some("latest") {
+            return self.render_latest_cell(text, cx);
+        }
+        if col_key == Some("runtime") {
+            return self.render_runtime_cell(text, is_unknown, cx);
+        }
+
+        let t = cx.theme();
+        let is_mono = matches!(col_key, Some("install_path" | "version"));
+        let color = if is_unknown || col_key == Some("install_path") {
+            t.muted_foreground
+        } else {
+            t.foreground
+        };
+        div()
+            .w_full()
+            .text_sm()
+            .when(is_mono, |d| {
+                d.font_family(t.mono_font_family.clone()).text_xs()
+            })
+            .truncate()
+            .text_color(color)
+            .child(text)
+            .into_any_element()
+    }
 }
 
 impl TableDelegate for DynamicTableDelegate {
@@ -620,9 +667,9 @@ impl TableDelegate for DynamicTableDelegate {
                 .fixed_left()
                 .paddings(Edges {
                     top: px(0.),
-                    right: px(4.),
+                    right: px(12.),
                     bottom: px(0.),
-                    left: px(16.),
+                    left: px(12.),
                 });
         }
         if col_ix == self.actions_col_ix() {
@@ -723,51 +770,10 @@ impl TableDelegate for DynamicTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        if col_ix == 0 {
-            return self.render_checkbox_cell(row_ix);
-        }
-        if col_ix == self.actions_col_ix() {
-            return self.render_row_actions_cell(row_ix, cx);
-        }
-
-        let col = self.data_column(col_ix);
-        let col_key = col.map(|c| c.key.as_str());
-        let row_opt = self.rows.get(row_ix);
-        let (text, is_unknown) = match (row_opt, col) {
-            (Some(row), Some(col)) => {
-                format_cell_value(row.cells.get(&col.key), self.unknown_label.as_ref())
-            }
-            _ => (self.unknown_label.to_string(), true),
-        };
-
-        // 方案 B：按列职责委托至独立小函数，避免调试构建下单个渲染帧栈过大。
-        if col_key == Some("name") {
-            return self.render_name_cell(row_opt, text, is_unknown, cx);
-        }
-        if col_key == Some("latest") {
-            return self.render_latest_cell(text, cx);
-        }
-        if col_key == Some("runtime") {
-            return self.render_runtime_cell(text, is_unknown, cx);
-        }
-
-        let t = cx.theme();
-        let is_mono = matches!(col_key, Some("install_path" | "version"));
-        let color = if is_unknown || col_key == Some("install_path") {
-            t.muted_foreground
-        } else {
-            t.foreground
-        };
-        div()
-            .w_full()
-            .text_sm()
-            .when(is_mono, |d| {
-                d.font_family(t.mono_font_family.clone()).text_xs()
-            })
-            .truncate()
-            .text_color(color)
-            .child(text)
-            .into_any_element()
+        // 表格只给外层单元格分配行高，内容必须占满它，才能相对整行居中。
+        h_flex()
+            .size_full()
+            .child(self.cell_content(row_ix, col_ix, cx))
     }
 
     fn context_menu(
