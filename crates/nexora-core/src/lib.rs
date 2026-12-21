@@ -408,6 +408,11 @@ pub enum Event {
         logged: bool,
     },
     /// 软件包快照事务性提交结果（成功时携带数据库确认的代次号）。
+    SnapshotReused {
+        source: String,
+        generation: u64,
+        committed: u64,
+    },
     PackageSnapshotSaved {
         id: u64,
         source: String,
@@ -526,6 +531,15 @@ impl Worker {
     }
 }
 
+/// 只比较持久化内容，扫描时间和请求代次属于本次刷新。
+fn same_content(a: &PackageSnapshot, b: &PackageSnapshot) -> bool {
+    a.source == b.source
+        && a.scope == b.scope
+        && a.rows == b.rows
+        && a.installations == b.installations
+        && a.warnings == b.warnings
+}
+
 pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>, Worker)> {
     let (queue, jobs) = async_channel::bounded::<WorkItem>(64);
     let (events, receiver) = async_channel::bounded(128);
@@ -533,6 +547,7 @@ pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>
     let handle = thread::Builder::new()
         .name("nexora-io".into())
         .spawn(move || {
+            let mut saved = BTreeMap::<(String, String), PackageSnapshot>::new();
             let mut current = Preferences::default();
             while let Ok(item) = jobs.recv_blocking() {
                 let id = item.id;
@@ -553,6 +568,9 @@ pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>
                     }
                     Job::LoadPackageSnapshot(source) => {
                         let result = storage.load_package_snapshot_for(source);
+                        if let Ok(Some(s)) = &result {
+                            saved.insert((s.source.clone(), s.scope.clone()), s.clone());
+                        }
                         let at = SystemTime::now();
                         let logged = storage.record(at, job, result.is_ok()).is_ok();
                         let _ = output.send_blocking(Event::PackageSnapshotLoaded {
@@ -570,7 +588,28 @@ pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>
                             .map(|s| s.source.clone())
                             .unwrap_or_else(|| DEFAULT_PACKAGES_SOURCE.to_owned());
                         let result = match item.snapshot.as_ref() {
-                            Some(snapshot) => storage.save_package_snapshot(snapshot),
+                            Some(snapshot) => {
+                                let key = (source.clone(), snapshot.scope.clone());
+                                if let Some(old) =
+                                    saved.get(&key).filter(|old| same_content(old, snapshot))
+                                {
+                                    let _ = output.send_blocking(Event::SnapshotReused {
+                                        source,
+                                        generation,
+                                        committed: old.generation,
+                                    });
+                                    continue;
+                                }
+                                // 串行队列以事务成功为准，失败后相同内容仍须重试。
+                                let result = storage.save_package_snapshot(snapshot);
+                                if let Ok(committed) = &result
+                                    && let Some(mut s) = item.snapshot
+                                {
+                                    s.generation = *committed;
+                                    saved.insert(key, s);
+                                }
+                                result
+                            }
                             None => Err(SnapshotStorageError::Validation(
                                 "缺少待保存的快照载荷".to_owned(),
                             )),
@@ -639,6 +678,27 @@ pub fn start(mut storage: impl Storage) -> io::Result<(Commands, Receiver<Event>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_reuse_only_ignores_scan_metadata() {
+        let mut s = crate::PackageSnapshot {
+            source: "npm".into(),
+            scope: "global".into(),
+            generation: 1,
+            collected_at_ms: 1,
+            rows: vec![],
+            warnings: vec![],
+            installations: vec![],
+        };
+        let original = s.clone();
+        s.generation += 1;
+        s.collected_at_ms += 1;
+        assert!(super::same_content(&original, &s));
+        s.warnings.push("partial".into());
+        assert!(!super::same_content(&original, &s));
+        s.warnings.clear();
+        s.rows.push(serde_json::json!({"id":"x"}));
+        assert!(!super::same_content(&original, &s));
+    }
     use super::*;
     #[test]
     fn full_queue_rejects_without_skipping_ids() {

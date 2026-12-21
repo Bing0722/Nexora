@@ -281,6 +281,7 @@ impl Workstation {
                         && self
                             .prefs
                             .is_plugin_enabled(self.packages.active_provider.plugin_id())
+                        && !self.packages.active().querying
                         && !self.packages.active().has_live_scanned
                     {
                         self.refresh_packages_all(false, window, cx);
@@ -603,6 +604,18 @@ impl Workstation {
                     logged,
                 });
                 self.history.truncate(50);
+            }
+            Event::SnapshotReused {
+                source,
+                generation,
+                committed,
+            } => {
+                self.active = None;
+                self.packages.apply_saved_snapshot(
+                    schema_view::PackageProviderId::from_source(&source),
+                    generation,
+                    Ok(committed),
+                );
             }
             Event::PackageSnapshotSaved {
                 id,

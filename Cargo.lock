@@ -4220,7 +4220,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexora"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-core",
  "nexora-host",
@@ -4243,7 +4243,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-cli"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-core",
  "nexora-host",
@@ -4266,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-core"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "async-channel",
  "crc32fast",
@@ -4282,7 +4282,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-host"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-core",
  "nexora-protocol",
@@ -4295,7 +4295,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-plugin-environment"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-sdk",
  "serde_json",
@@ -4303,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-plugin-packages"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-core",
  "nexora-host",
@@ -4323,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-plugin-runtime"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-sdk",
  "serde_json",
@@ -4331,7 +4331,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-protocol"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "semver",
  "serde",
@@ -4340,7 +4340,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-provider-cargo"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-sdk",
  "serde_json",
@@ -4348,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-provider-npm"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-sdk",
  "serde_json",
@@ -4356,7 +4356,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-provider-pnpm"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-sdk",
  "serde_json",
@@ -4364,7 +4364,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-provider-vcpkg"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-sdk",
  "serde_json",
@@ -4372,7 +4372,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-provider-winget"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-sdk",
  "serde_json",
@@ -4380,14 +4380,14 @@ dependencies = [
 
 [[package]]
 name = "nexora-runtime"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-protocol",
 ]
 
 [[package]]
 name = "nexora-runtime-builtin"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-core",
  "nexora-protocol",
@@ -4399,7 +4399,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-runtime-process"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-protocol",
  "nexora-runtime",
@@ -4410,7 +4410,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-sdk"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-protocol",
  "nexora-ui-schema",
@@ -4420,7 +4420,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-storage"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-core",
  "rusqlite",
@@ -4430,7 +4430,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-ui"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "gpui-kit",
  "nexora-core",
@@ -4440,7 +4440,7 @@ dependencies = [
 
 [[package]]
 name = "nexora-ui-schema"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "serde",
  "serde_json",
@@ -5102,7 +5102,7 @@ dependencies = [
 
 [[package]]
 name = "package-sample-plugin"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "nexora-core",
  "nexora-host",
