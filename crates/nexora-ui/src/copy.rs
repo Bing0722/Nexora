@@ -451,10 +451,18 @@ pub const fn pkg_mutation_ok(english: bool) -> &'static str {
     )
 }
 
+pub const fn pkg_mutation_timeout(english: bool) -> &'static str {
+    tr(
+        english,
+        "操作超时，结果尚未确认。请刷新列表核对版本，避免重复操作。",
+        "Operation timed out. Refresh to verify the version before trying again.",
+    )
+}
+
 pub const fn pkg_mutation_failed(english: bool) -> &'static str {
     tr(
         english,
-        "操作失败，请检查权限或网络后重试。",
+        "操作失败，请核对当前版本、权限和网络。",
         "Operation failed; check permissions or network.",
     )
 }

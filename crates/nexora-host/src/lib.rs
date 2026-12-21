@@ -975,9 +975,10 @@ async fn handle_reverse_request(
     let params: ServiceInvokeParams = serde_json::from_value(req.params)
         .map_err(|err| RpcError::invalid_params(err.to_string(), Some("params".to_owned())))?;
     let chain = CallChain::from_vec(params.call_chain);
+    // 未指定预算仍按短请求处理，显式长任务也必须有上限，避免无限占用会话。
     let timeout = params
         .timeout_ms
-        .map(|ms| Duration::from_millis(ms.min(10_000)))
+        .map(|ms| Duration::from_millis(ms.min(330_000)))
         .unwrap_or(Duration::from_secs(10));
     host.invoke_service_internal(
         Some(&caller_id),

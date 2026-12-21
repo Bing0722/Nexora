@@ -893,6 +893,7 @@ pub(super) struct ProviderPackagesData {
     pub(super) warnings: Vec<String>,
     pub(super) last_updated: Option<String>,
     pub(super) query_error: Option<String>,
+    mutation_error: Option<String>,
     pub(super) storage_error: Option<String>,
     pub(super) selected_row_id: Option<String>,
 }
@@ -921,6 +922,7 @@ impl ProviderPackagesData {
             warnings,
             last_updated: None,
             query_error: None,
+            mutation_error: None,
             storage_error: None,
             selected_row_id: None,
         }
@@ -1281,7 +1283,7 @@ impl PackagesSchemaState {
             return None;
         }
         slot.querying = false;
-        slot.manual_query = false;
+        let manual = std::mem::take(&mut slot.manual_query);
         match result.payload {
             Ok(snapshot) => {
                 let parsed = match parse_table_data(&snapshot.to_table_payload_json()) {
@@ -1293,6 +1295,9 @@ impl PackagesSchemaState {
                 };
                 slot.has_live_scanned = true;
                 slot.query_error = None;
+                if manual {
+                    slot.mutation_error = None;
+                }
                 let collected_at = format_utc_hms(snapshot.collected_at_ms);
                 let valid_ids: HashSet<String> = parsed.rows.iter().map(|r| r.id.clone()).collect();
                 slot.checked_row_ids.retain(|id| valid_ids.contains(id));
@@ -1826,6 +1831,7 @@ impl Workstation {
                 return false;
             };
             let generation = slot.next_mutation_generation();
+            slot.mutation_error = None;
             slot.mutating = true;
             (target_id, npm_bin, generation)
         };
@@ -1836,7 +1842,7 @@ impl Workstation {
         {
             let slot = self.packages.provider_mut(provider);
             slot.mutating = false;
-            slot.query_error = Some(err.to_string());
+            slot.mutation_error = Some(err.to_string());
             self.packages.rebuild_visible_table(self.prefs.english, cx);
             crate::toast::push(
                 window,
@@ -1866,6 +1872,7 @@ impl Workstation {
         let generation = {
             let slot = self.packages.provider_mut(provider);
             let generation = slot.next_mutation_generation();
+            slot.mutation_error = None;
             slot.mutating = true;
             generation
         };
@@ -1880,7 +1887,7 @@ impl Workstation {
         ) {
             let slot = self.packages.provider_mut(provider);
             slot.mutating = false;
-            slot.query_error = Some(err.to_string());
+            slot.mutation_error = Some(err.to_string());
             self.packages.rebuild_visible_table(self.prefs.english, cx);
             crate::toast::push(
                 window,
@@ -1906,6 +1913,7 @@ impl Workstation {
         let generation = {
             let slot = self.packages.provider_mut(provider);
             let generation = slot.next_mutation_generation();
+            slot.mutation_error = None;
             slot.mutating = true;
             generation
         };
@@ -1919,7 +1927,7 @@ impl Workstation {
         ) {
             let slot = self.packages.provider_mut(provider);
             slot.mutating = false;
-            slot.query_error = Some(err.to_string());
+            slot.mutation_error = Some(err.to_string());
             self.packages.rebuild_visible_table(self.prefs.english, cx);
             crate::toast::push(
                 window,
@@ -1944,6 +1952,7 @@ impl Workstation {
         let generation = {
             let slot = self.packages.provider_mut(provider);
             let generation = slot.next_mutation_generation();
+            slot.mutation_error = None;
             slot.mutating = true;
             generation
         };
@@ -1954,7 +1963,7 @@ impl Workstation {
         {
             let slot = self.packages.provider_mut(provider);
             slot.mutating = false;
-            slot.query_error = Some(err.to_string());
+            slot.mutation_error = Some(err.to_string());
             self.packages.rebuild_visible_table(self.prefs.english, cx);
             crate::toast::push(
                 window,
@@ -2002,7 +2011,13 @@ impl Workstation {
                 self.refresh_provider_packages(provider, false, window, cx);
             }
             Err(err) => {
-                slot.query_error = Some(err.to_string());
+                let message = if matches!(err, PackageQueryError::Timeout) {
+                    copy::pkg_mutation_timeout(en).to_owned()
+                } else {
+                    format!("{} ({err})", copy::pkg_mutation_failed(en))
+                };
+                let message = format!("{target} · {message}");
+                slot.mutation_error = Some(message.clone());
                 if is_active {
                     self.packages.rebuild_visible_table(en, cx);
                 }
@@ -2012,7 +2027,7 @@ impl Workstation {
                     crate::toast::ToastKind::Error,
                     self.prefs.toast_placement,
                     copy::page_title(nexora_core::Page::Packages, en),
-                    format!("{} ({err})", copy::pkg_mutation_failed(en)),
+                    message,
                 );
             }
         }
@@ -2051,7 +2066,7 @@ impl Workstation {
             } else {
                 crate::toast::ToastKind::Error
             };
-            slot.query_error = Some(
+            slot.mutation_error = Some(
                 failed
                     .iter()
                     .take(2)
@@ -2484,6 +2499,13 @@ impl Workstation {
             )));
         }
 
+        if let Some(ref error) = active.mutation_error {
+            root = root.child(div().flex_none().child(kit::StatusBanner::new(
+                kit::Tone::Danger,
+                Glyph::TriangleAlert,
+                error.clone(),
+            )));
+        }
         if let Some(ref query_err) = active.query_error {
             root = root.child(div().flex_none().child(kit::StatusBanner::new(
                 kit::Tone::Danger,

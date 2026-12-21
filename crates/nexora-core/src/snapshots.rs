@@ -34,9 +34,10 @@ fn default_provider_npm() -> String {
 
 const HOST_QUEUE_CAPACITY: usize = 8;
 const HOST_EVENTS_CAPACITY: usize = 32;
-const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_OUTDATED_TIMEOUT: Duration = Duration::from_secs(20);
-const DEFAULT_MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(45);
+const DEFAULT_OUTDATED_TIMEOUT: Duration = Duration::from_secs(60);
+// 覆盖最长 300 秒的工具执行时限，并为插件激活、探测和回包留出余量。
+const DEFAULT_MUTATION_TIMEOUT: Duration = Duration::from_secs(330);
 
 /// 已检测到的单个 npm / Node.js 安装路径元数据。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

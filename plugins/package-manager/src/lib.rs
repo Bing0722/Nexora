@@ -143,6 +143,18 @@ impl PluginHandler for PackageManagerPlugin {
             SERVICE_PACKAGES_UPGRADE => "upgrade",
             _ => return Err(RpcError::service_unavailable(params.service)),
         };
-        ctx.invoke_service(format!("{prefix}.{op}"), "^1.0", params.input)
+        // 默认反向调用只有 10 秒。沿用上游剩余预算，给内外两层回执各留出余量。
+        let remaining = params.timeout_ms.unwrap_or(10_000).min(330_000);
+        if remaining <= 200 {
+            return Err(RpcError::timeout(None));
+        }
+        let nested = ServiceInvokeParams {
+            service: format!("{prefix}.{op}"),
+            requires: "^1.0".to_owned(),
+            input: params.input,
+            timeout_ms: Some(remaining - 200),
+            call_chain: params.call_chain,
+        };
+        ctx.invoke_service_with_options(nested, std::time::Duration::from_millis(remaining - 100))
     }
 }

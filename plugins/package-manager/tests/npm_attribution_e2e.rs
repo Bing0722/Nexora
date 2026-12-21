@@ -393,6 +393,10 @@ impl NpmCommandRunner for RecordingRunner {
         args: &[String],
         _timeout: Duration,
     ) -> Result<String, String> {
+        // 模拟慢下载，跨过原先 SDK 和宿主的双重 10 秒限制，不启动真实包管理器。
+        if args.last().is_some_and(|spec| spec == "typescript@5.9.0") {
+            std::thread::sleep(Duration::from_millis(10_200));
+        }
         self.calls.lock().expect("lock").push(args.to_vec());
         Ok("ok".to_owned())
     }
@@ -744,7 +748,7 @@ async fn outdated_and_confirmed_mutations_route_safely_per_installation() {
         SERVICE_PACKAGES_UPGRADE,
         "^1.0",
         json!({ "npm_bin": npm_bin, "name": "typescript", "target_version": "5.9.0", "confirmed": true }),
-        Duration::from_secs(5),
+        Duration::from_secs(20),
     )
     .await
     .expect("upgrade 应成功");
